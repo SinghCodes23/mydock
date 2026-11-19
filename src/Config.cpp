@@ -239,7 +239,7 @@ Config::Config() {
     mediaExes = {L"vlc.exe", L"mpv.exe", L"wmplayer.exe", L"potplayermini64.exe",
                  L"potplayermini.exe", L"mpc-hc64.exe", L"mpc-hc.exe", L"mpc-be64.exe",
                  L"video.ui.exe", L"spotify.exe"};
-    slides = {{L"music", true}, {L"dock", true}, {L"controls", true}, {L"launcher", true}, {L"clock", true}};
+    slides = {{L"music", true}, {L"controls", true}, {L"launcher", true}, {L"clock", true}};
 }
 
 std::vector<std::wstring> Config::EnabledSlides() const {

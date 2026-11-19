@@ -10,6 +10,7 @@
 
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "FileShelf.h"
@@ -55,7 +56,10 @@ struct DockScene {
     bool hoverClose = false;
     int hoverClip = -1;
     int flashClip = -1;
-    int dragTile = -1;              // item currently being dragged out (dimmed)
+    const std::unordered_set<uint32_t>* selected = nullptr;  // selected item ids
+    bool dragging = false;          // selected tiles are being dragged out (dimmed)
+    bool marquee = false;           // rubber-band selection rectangle active
+    D2D1_RECT_F marqueeRect{};      // pill-local DIPs
     bool zipBusy = false;
     bool snipArmed = false;
     bool zippable = false;

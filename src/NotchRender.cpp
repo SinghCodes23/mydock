@@ -302,6 +302,7 @@ void Renderer::DrawDock(float w, float h, float a, const DockScene& d) {
     (void)h;
     const size_t n = d.items ? d.items->size() : 0;
     const size_t nclips = d.clips ? d.clips->size() : 0;
+    const size_t selCount = d.selected ? d.selected->size() : 0;
 
     auto pill = [&](const D2D1_RECT_F& r, float radius, float alpha) {
         brush_->SetColor(White(alpha * a));
@@ -318,13 +319,18 @@ void Renderer::DrawDock(float w, float h, float a, const DockScene& d) {
     };
 
     wchar_t filesLabel[24];
-    if (n) swprintf_s(filesLabel, L"Files \u00B7 %zu", n);
+    if (selCount) swprintf_s(filesLabel, L"%zu selected", selCount);
+    else if (n) swprintf_s(filesLabel, L"Files \u00B7 %zu", n);
     else wcscpy_s(filesLabel, L"Files");
     tab(TabFilesRect(), filesLabel, d.tab == 0, d.hoverBtn == DockBtn::TabFiles);
     tab(TabClipRect(), L"Clipboard", d.tab == 1, d.hoverBtn == DockBtn::TabClip);
 
     if (d.tab == 0) {
-        button(ZipBtn(w), d.zipBusy ? L"\u2026" : L"Zip", d.zippable && !d.zipBusy, d.hoverBtn == DockBtn::Zip, d.zipBusy);
+        wchar_t zipLabel[16];
+        if (d.zipBusy) wcscpy_s(zipLabel, L"\u2026");
+        else if (selCount) swprintf_s(zipLabel, L"Zip %zu", selCount);  // "Zip 3" = only the 3 selected
+        else wcscpy_s(zipLabel, L"Zip");
+        button(ZipBtn(w), zipLabel, d.zippable && !d.zipBusy, d.hoverBtn == DockBtn::Zip, d.zipBusy);
         button(SnipBtn(w), L"Snip", true, d.hoverBtn == DockBtn::Snip, d.snipArmed);
     }
     button(ClearBtn(w), L"Clear", d.tab == 0 ? n > 0 : nclips > 0, d.hoverBtn == DockBtn::Clear, false);
@@ -340,8 +346,14 @@ void Renderer::DrawDock(float w, float h, float a, const DockScene& d) {
                 const ShelfItem& it = (*d.items)[idx];
                 const D2D1_RECT_F t = Tile(slot);
                 const bool hover = (int)idx == d.hoverTile;
-                const float dim = (int)idx == d.dragTile ? 0.45f : 1.f;
-                pill(t, 9.f, (hover ? 0.11f : 0.055f) * dim);
+                const bool isSel = d.selected && d.selected->count(it.id) > 0;
+                const float dim = (d.dragging && isSel) ? 0.45f : 1.f;
+                pill(t, 9.f, (isSel ? 0.20f : (hover ? 0.11f : 0.055f)) * dim);
+                if (isSel) {
+                    brush_->SetColor(White(0.5f * a * dim));
+                    dc_->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(t.left + 0.5f, t.top + 0.5f, t.right - 0.5f, t.bottom - 0.5f), 9.f, 9.f),
+                                              brush_.Get(), 1.f);
+                }
 
                 const float cx = (t.left + t.right) * 0.5f;
                 if (ID2D1Bitmap1* ic = Icon(it)) {
@@ -364,6 +376,13 @@ void Renderer::DrawDock(float w, float h, float a, const DockScene& d) {
                     dc_->DrawLine(D2D1::Point2F(ccx - 3.f, ccy - 3.f), D2D1::Point2F(ccx + 3.f, ccy + 3.f), brush_.Get(), 1.3f);
                     dc_->DrawLine(D2D1::Point2F(ccx - 3.f, ccy + 3.f), D2D1::Point2F(ccx + 3.f, ccy - 3.f), brush_.Get(), 1.3f);
                 }
+            }
+            if (d.marquee) {  // rubber-band selection rectangle
+                const D2D1_RECT_F& m = d.marqueeRect;
+                brush_->SetColor(White(0.09f * a));
+                dc_->FillRectangle(m, brush_.Get());
+                brush_->SetColor(White(0.42f * a));
+                dc_->DrawRectangle(D2D1::RectF(m.left + 0.5f, m.top + 0.5f, m.right - 0.5f, m.bottom - 0.5f), brush_.Get(), 1.f);
             }
             if (n > (size_t)kTiles) {  // thin scroll indicator
                 const float x0 = 16.f, x1 = w - 16.f, y = 130.f;
@@ -417,7 +436,13 @@ void Renderer::DrawDock(float w, float h, float a, const DockScene& d) {
             const wchar_t* msg = nullptr;
             if (d.zipBusy) msg = L"Creating zip\u2026";
             else if (d.snipArmed) msg = L"Waiting for your screenshot\u2026";
-            else if (n) msg = L"Drag a tile out to share it \u00B7 double-click a zip to rename";
+            wchar_t hint[96];
+            if (!d.zipBusy && !d.snipArmed && selCount) {
+                swprintf_s(hint, L"%zu selected \u00B7 drag them out together \u00B7 Zip packs only these", selCount);
+                msg = hint;
+            } else if (!d.zipBusy && !d.snipArmed && n) {
+                msg = L"Hold and drag to select \u00B7 drag a tile out to share \u00B7 Zip packs all";
+            }
             if (msg) Text(msg, (UINT32)wcslen(msg), fSmall_.Get(), bar, White(0.42f * a));
         }
         if (d.items) PruneIcons(*d.items);

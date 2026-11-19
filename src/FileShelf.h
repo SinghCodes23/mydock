@@ -65,7 +65,8 @@ public:
     // ---- zip
     bool ZipBusy() const { return zipBusy_; }
     bool HasZippable() const;  // at least one staged item that is not itself a zip
-    bool StartZip(const std::wstring& baseName);
+    // onlyIds empty = every non-zip item; otherwise exactly those items (the user's selection).
+    bool StartZip(const std::wstring& baseName, const std::vector<uint32_t>& onlyIds = {});
 
     // ---- drag out (blocks inside DoDragDrop). Returns the final DROPEFFECT_*.
     static DWORD DragOut(const std::vector<std::wstring>& paths);

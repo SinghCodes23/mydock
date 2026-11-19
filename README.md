@@ -17,18 +17,20 @@ Quit: right-click the pill -> *Quit mydock*, or `taskkill /im mydock.exe`.
 
 ## Phase 2 - File Dock
 
-The dock is both a **slide** (id `dock`) and a **hard override**: while 1+ files are staged or a
-file is being dragged in, hover/click always opens the dock and the slide deck is locked until the
-dock is cleared. With an empty dock, scroll to the "File Dock" slide (Shift+wheel / horizontal
-swipe) to reach it. Existing configs get the `dock` slide appended at the end of the deck.
+The dock is a **hard override**, not a slide: while 1+ files are staged or a file is being dragged
+in, hover/click always opens the dock and the slide deck is locked until the dock is cleared. With an
+empty dock you see your normal slides.
 
+- **Select**: click and hold on empty space in the tile area and drag to draw a selection
+  rectangle; click selects one tile, Ctrl+click toggles. Dragging a selected tile drags all selected.
 - **Tiles**: icon, name, size. 5 visible, plain mouse wheel scrolls the row when there are more.
   Hover a tile for its x button.
 - **Drag out**: press a tile and drag it into Explorer, WhatsApp, Discord, Gmail, a browser... Copy
   only, your originals are never moved. With `autoCleanDockAfterDrag` (default on) the tile is
   removed after a successful drop; a temp zip is deleted ~60 s later so the receiving app can
   finish reading it.
-- **Zip**: click *Zip*, type a name (the box starts with `Archive_<YYYYMMDD_HHMMSS>` selected;
+- **Zip**: with tiles selected the button reads *Zip 3* and packs only those; with nothing selected it
+  packs everything. Click *Zip*, type a name (the box starts with `Archive_<YYYYMMDD_HHMMSS>` selected;
   Enter creates it, Esc cancels). The zip is written to `%TEMP%\mydock\` only - never next to your
   files - and appears as a new tile alongside the originals, ready to drag out. Double-click a zip
   tile to rename it later. Folders are zipped recursively; already-compressed formats are stored.
