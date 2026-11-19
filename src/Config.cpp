@@ -291,7 +291,9 @@ bool Config::Load() {
     ReadExeList(root, "mediaExes", c.mediaExes);
     ReadExeList(root, "gameExes", c.gameExes);
     ReadBool(root, "showLyricsOnMinimizedDock", c.showLyricsOnMinimizedDock);
-    ReadBool(root, "autoCleanDockAfterDrag", c.autoCleanDockAfterDrag);
+    ReadInt(root, "autoCleanAfterDrops", c.autoCleanAfterDrops, 0, 20);
+    if (auto* old = root.Get("autoCleanDockAfterDrag"); old && old->t == JVal::Bool && !root.Get("autoCleanAfterDrops"))
+        c.autoCleanAfterDrops = old->b ? 3 : 0;  // migrate the old on/off switch
     ReadBool(root, "showTimerOnMinimizedDock", c.showTimerOnMinimizedDock);
     ReadStr(root, "launcherHotkey", c.launcherHotkey);
     ReadStr(root, "micMuteHotkey", c.micMuteHotkey);
@@ -341,7 +343,7 @@ bool Config::Save() const {
     }
     j += "],\n";
     j += std::string("  \"showLyricsOnMinimizedDock\": ") + B(showLyricsOnMinimizedDock) + ",\n";
-    j += std::string("  \"autoCleanDockAfterDrag\": ") + B(autoCleanDockAfterDrag) + ",\n";
+    j += "  \"autoCleanAfterDrops\": " + std::to_string(autoCleanAfterDrops) + ",\n";
     j += std::string("  \"showTimerOnMinimizedDock\": ") + B(showTimerOnMinimizedDock) + ",\n";
     j += "  \"launcherHotkey\": " + Esc(launcherHotkey) + ",\n";
     j += "  \"micMuteHotkey\": " + Esc(micMuteHotkey) + ",\n";

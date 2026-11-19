@@ -53,3 +53,19 @@ at least one file is staged. Follow-up idea: give the clipboard its own slide.
 - [ ] Icons are drawn with Direct2D geometry (no image files, no extra memory)
 
 Labels: `enhancement`, `ui`   (blocked until the preview is approved)
+
+---
+
+### 5. A file leaves the dock after 3 successful drag-outs
+
+**Why:** I want to send the same file to 2-3 places without putting it back.
+
+**Done when**
+- [ ] Each tile counts its own successful drops (a cancelled drag counts nothing)
+- [ ] After 3 drops the tile is removed; before that it stays
+- [ ] Small dots on the tile show the drops left
+- [ ] `autoCleanAfterDrops` in config.json (default 3, 0 = never); the old `autoCleanDockAfterDrag` is migrated
+- [ ] A zip's temp file survives until its tile is removed
+- [ ] Later (Phase 5): control-app dropdown 2 / 3 / 4 / by time
+
+Labels: `enhancement`, `phase-2`   Milestone: `Phase 2.1`

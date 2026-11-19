@@ -121,6 +121,8 @@ void Renderer::Release() {
     if (dc_) dc_->SetTarget(nullptr);
     noiseBrush_.Reset(); noise_.Reset(); brush_.Reset();
     icons_.clear();
+    for (auto& g : iconGeo_) g.Reset();
+    iconStroke_.Reset();
     fLabel_.Reset(); fTitle_.Reset(); fSmall_.Reset(); fRow_.Reset(); fHdr_.Reset(); fBtn_.Reset(); fTile_.Reset();
     ellipsis_.Reset(); dw_.Reset();
     effect_.Reset(); visual_.Reset(); target_.Reset(); dcomp_.Reset();
@@ -242,13 +244,30 @@ void Renderer::Draw(const Scene& s) {
                     Text(sub, (UINT32)wcslen(sub), fSmall_.Get(),
                          D2D1::RectF(cx - w * 0.5f, h * 0.30f + 30.f, cx + w * 0.5f, h * 0.30f + 50.f), White(0.45f * a));
                 }
-                if (count > 1) {  // pagination dots
-                    const float gap = 13.f;
+                if (count > 1) {  // navigation icons (one per slide): dull grey when idle, lit white + soft glow when active
+                    const float gap = 28.f, cy = h - 15.f;
+                    const float iconSize = 15.f;  // same size for every icon, active or not
                     const float startX = w * 0.5f - gap * (count - 1) * 0.5f;
                     for (int i = 0; i < count; ++i) {
-                        const float k = 1.f - std::min(1.f, std::fabs((float)i - s.slidePos));
-                        brush_->SetColor(White((0.28f + 0.62f * k) * expA));
-                        dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(startX + i * gap, h - 9.f), 2.5f + k, 2.5f + k), brush_.Get());
+                        const float k = 1.f - std::min(1.f, std::fabs((float)i - s.slidePos));  // 1 = active, eases while sliding
+                        const float cx = startX + i * gap;
+                        const float lift = 1.5f * k;  // the active icon floats up a little
+                        const std::wstring empty;
+                        const std::wstring& id = (ids && i < (int)ids->size()) ? (*ids)[i] : empty;
+                        const float grey = 0.40f + 0.60f * k;  // 0.40 = dull, 1.0 = white
+                        const D2D1_COLOR_F col = D2D1::ColorF(grey, grey, grey, (0.55f + 0.45f * k) * expA);
+                        IconKind kind;
+                        if (IconForSlide(id, kind)) {
+                            if (k > 0.02f) {  // glow from behind: the same icon redrawn with fatter, fainter strokes
+                                DrawIcon(kind, cx, cy - lift, iconSize, D2D1::ColorF(1.f, 1.f, 1.f, 0.05f * k * expA), 6.0f);
+                                DrawIcon(kind, cx, cy - lift, iconSize, D2D1::ColorF(1.f, 1.f, 1.f, 0.08f * k * expA), 4.0f);
+                                DrawIcon(kind, cx, cy - lift, iconSize, D2D1::ColorF(1.f, 1.f, 1.f, 0.12f * k * expA), 2.7f);
+                            }
+                            DrawIcon(kind, cx, cy - lift, iconSize, col);
+                        } else {  // unknown slide id: fall back to the old dot
+                            brush_->SetColor(col);
+                            dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 2.5f + k, 2.5f + k), brush_.Get());
+                        }
                     }
                 }
             }
@@ -257,6 +276,25 @@ void Renderer::Draw(const Scene& s) {
     dc_->SetTransform(D2D1::Matrix3x2F::Identity());
 }
 
+
+// ------------------------------------------------------------------ icons
+void Renderer::DrawIcon(IconKind kind, float cx, float cy, float size, D2D1_COLOR_F color, float strokeScale) {
+    const int ix = (int)kind;
+    if (ix < 0 || ix >= kIconKinds || !dc_ || !d2dFactory_) return;
+    if (!iconGeo_[ix] && FAILED(BuildIconGeometry(d2dFactory_.Get(), kind, &iconGeo_[ix]))) return;
+    if (!iconStroke_) {
+        const D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+                                                                          D2D1_LINE_JOIN_ROUND, 10.f, D2D1_DASH_STYLE_SOLID, 0.f);
+        d2dFactory_->CreateStrokeStyle(sp, nullptr, 0, &iconStroke_);
+    }
+    const float sc = size / 24.f;
+    D2D1_MATRIX_3X2_F saved;
+    dc_->GetTransform(&saved);
+    dc_->SetTransform(D2D1::Matrix3x2F::Scale(sc, sc) * D2D1::Matrix3x2F::Translation(cx - size * 0.5f, cy - size * 0.5f) * saved);
+    brush_->SetColor(color);
+    dc_->DrawGeometry(iconGeo_[ix].Get(), brush_.Get(), kIconStroke * strokeScale, iconStroke_.Get());
+    dc_->SetTransform(saved);
+}
 
 // ------------------------------------------------------------------ File Dock
 namespace {
@@ -359,6 +397,16 @@ void Renderer::DrawDock(float w, float h, float a, const DockScene& d) {
                 if (ID2D1Bitmap1* ic = Icon(it)) {
                     D2D1_RECT_F dst = D2D1::RectF(cx - kIconDip * 0.5f, t.top + 8.f, cx + kIconDip * 0.5f, t.top + 8.f + kIconDip);
                     dc_->DrawBitmap(ic, &dst, a * dim, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, nullptr, nullptr);
+                }
+                if (d.dropLimit > 1 && it.drops > 0) {  // drops left: filled dot = still available, hollow = used
+                    const int shown = std::min(d.dropLimit, 6);
+                    for (int k = 0; k < shown; ++k) {
+                        const D2D1_ELLIPSE e = D2D1::Ellipse(D2D1::Point2F(t.left + 8.f + 6.f * (float)k, t.top + 6.f), 2.f, 2.f);
+                        const bool left = k >= it.drops;
+                        brush_->SetColor(White((left ? 0.85f : 0.4f) * a * dim));
+                        if (left) dc_->FillEllipse(e, brush_.Get());
+                        else dc_->DrawEllipse(e, brush_.Get(), 1.f);
+                    }
                 }
                 const std::wstring name = it.Name();
                 Text(name.c_str(), (UINT32)name.size(), fTile_.Get(), D2D1::RectF(t.left + 3.f, t.top + 44.f, t.right - 3.f, t.top + 62.f),

@@ -14,11 +14,16 @@ PR by writing `Fixes #12` in the PR description.
 - [ ] Clipboard tab keeps the last 5 snippets, click copies
 
 ## Phase 2.1 (milestone) - dock polish
-- [ ] #1 Select several files with click-and-hold (marquee), drag them out together
-- [ ] #2 Zip only the selected files, everything when nothing is selected
-- [ ] #3 Dock opens only when files are in it (not a slide any more)
-- [ ] #4 Navigation dots become small icons (waiting for the icon preview to be approved)
+- [x] #1 Select several files with click-and-hold (marquee), drag them out together
+- [x] #2 Zip only the selected files, everything when nothing is selected
+- [x] #3 Dock opens only when files are in it (not a slide any more)
+- [ ] #4 Navigation dots become small icons (approved, built on `feature/nav-icons`, needs your test)
 - [ ] Follow-up: Snip / Clipboard are unreachable while the dock is empty - give the clipboard its own slide?
+
+## Next up
+- [ ] #5 Multi-drop: a file leaves the dock after 3 successful drag-outs (branch `feature/multi-drop`)
+- [ ] Phase 2.2a animation engine (+ motion lab preview)
+- [ ] Phase 2.2 clipboard + shelf slide (see docs/FEATURES.md)
 
 ## Phase 3
 - [ ] MediaLyrics: GSMTC session, metadata, play / pause / next / prev, seek
