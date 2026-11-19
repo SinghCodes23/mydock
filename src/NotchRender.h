@@ -57,6 +57,7 @@ struct DockScene {
     int hoverClip = -1;
     int flashClip = -1;
     const std::unordered_set<uint32_t>* selected = nullptr;  // selected item ids
+    int dropLimit = 0;              // drops before a tile leaves the dock (0 = never); drives the dots
     bool dragging = false;          // selected tiles are being dragged out (dimmed)
     bool marquee = false;           // rubber-band selection rectangle active
     D2D1_RECT_F marqueeRect{};      // pill-local DIPs

@@ -277,6 +277,11 @@ int FileShelf::IndexOfId(uint32_t id) const {
     return -1;
 }
 
+int FileShelf::BumpDrops(uint32_t id) {
+    const int i = IndexOfId(id);
+    return i < 0 ? 0 : ++items_[(size_t)i].drops;
+}
+
 void FileShelf::SetIconPx(int px) {
     px = std::clamp(px, 16, 128);
     if (px == iconPx_) return;

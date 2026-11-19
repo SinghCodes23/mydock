@@ -25,7 +25,7 @@ struct Config {
 
     // Music / dock / hotkeys
     bool showLyricsOnMinimizedDock = false;
-    bool autoCleanDockAfterDrag = true;
+    int autoCleanAfterDrops = 3;  // a staged file leaves the dock after this many successful drag-outs; 0 = never
     bool showTimerOnMinimizedDock = false;
     std::wstring launcherHotkey = L"Alt+Space";
     std::wstring micMuteHotkey = L"Ctrl+Alt+M";

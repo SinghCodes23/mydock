@@ -22,6 +22,7 @@ struct ShelfItem {
     bool temp = false;          // created by mydock (zip / clipboard snip): lives in %TEMP%\mydock
     bool isDir = false;
     uint64_t size = 0;
+    int drops = 0;              // successful drag-outs so far (the dock removes the tile after the limit)
     int iconPx = 0;
     std::vector<uint32_t> icon; // iconPx*iconPx premultiplied BGRA (a few KB per file)
 
@@ -53,6 +54,7 @@ public:
     const std::vector<ShelfItem>& Items() const { return items_; }
     bool Empty() const { return items_.empty(); }
     int IndexOfId(uint32_t id) const;
+    int BumpDrops(uint32_t id);   // +1 successful drag-out; returns the new count (0 if the id is gone)
     void SetIconPx(int px);
     void Add(std::vector<std::wstring>&& paths, bool temp = false);
     void RemoveAt(size_t i, bool deleteTempNow);   // false => temp file is deleted later (post-drag)
