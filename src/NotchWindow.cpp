@@ -702,12 +702,22 @@ void NotchWindow::StartDragOut(int idx) {
 
     draggingOut_ = false;
     tracking_ = false;  // the modal loop swallowed our WM_MOUSELEAVE bookkeeping
-    if ((effect & (DROPEFFECT_COPY | DROPEFFECT_MOVE)) && cfg_.autoCleanDockAfterDrag) {
+    if (effect & (DROPEFFECT_COPY | DROPEFFECT_MOVE)) {
+        // Each file counts its own successful drops; it leaves the dock after the configured number
+        // (default 3) so the same file can be sent to a few places. A cancelled drag counts nothing.
+        const int limit = cfg_.autoCleanAfterDrops;
+        bool removed = false;
         for (uint32_t id : ids) {
-            const int i = shelf_.IndexOfId(id);
-            if (i >= 0) shelf_.RemoveAt((size_t)i, false);  // temp zips are deleted ~60 s later
+            const int drops = shelf_.BumpDrops(id);
+            if (limit > 0 && drops >= limit) {
+                const int i = shelf_.IndexOfId(id);
+                if (i >= 0) {
+                    shelf_.RemoveAt((size_t)i, false);  // temp zips are deleted ~60 s later
+                    removed = true;
+                }
+            }
         }
-        AfterRemove();
+        if (removed) AfterRemove();
     }
     if (expanded_ && !CursorOverPill()) ArmCollapse();
     Retarget();
@@ -937,6 +947,7 @@ Scene NotchWindow::BuildScene() const {
     d.flashClip = flashClip_;
     d.selected = &sel_;
     d.dragging = draggingOut_;
+    d.dropLimit = cfg_.autoCleanAfterDrops;
     d.marquee = marquee_;
     d.marqueeRect = D2D1_RECT_F{std::min(mqX0_, mqX1_), std::min(mqY0_, mqY1_), std::max(mqX0_, mqX1_), std::max(mqY0_, mqY1_)};
     d.zipBusy = shelf_.ZipBusy();

@@ -360,6 +360,16 @@ void Renderer::DrawDock(float w, float h, float a, const DockScene& d) {
                     D2D1_RECT_F dst = D2D1::RectF(cx - kIconDip * 0.5f, t.top + 8.f, cx + kIconDip * 0.5f, t.top + 8.f + kIconDip);
                     dc_->DrawBitmap(ic, &dst, a * dim, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, nullptr, nullptr);
                 }
+                if (d.dropLimit > 1 && it.drops > 0) {  // drops left: filled dot = still available, hollow = used
+                    const int shown = std::min(d.dropLimit, 6);
+                    for (int k = 0; k < shown; ++k) {
+                        const D2D1_ELLIPSE e = D2D1::Ellipse(D2D1::Point2F(t.left + 8.f + 6.f * (float)k, t.top + 6.f), 2.f, 2.f);
+                        const bool left = k >= it.drops;
+                        brush_->SetColor(White((left ? 0.85f : 0.4f) * a * dim));
+                        if (left) dc_->FillEllipse(e, brush_.Get());
+                        else dc_->DrawEllipse(e, brush_.Get(), 1.f);
+                    }
+                }
                 const std::wstring name = it.Name();
                 Text(name.c_str(), (UINT32)name.size(), fTile_.Get(), D2D1::RectF(t.left + 3.f, t.top + 44.f, t.right - 3.f, t.top + 62.f),
                      White(0.92f * a * dim));

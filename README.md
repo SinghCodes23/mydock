@@ -26,9 +26,10 @@ empty dock you see your normal slides.
 - **Tiles**: icon, name, size. 5 visible, plain mouse wheel scrolls the row when there are more.
   Hover a tile for its x button.
 - **Drag out**: press a tile and drag it into Explorer, WhatsApp, Discord, Gmail, a browser... Copy
-  only, your originals are never moved. With `autoCleanDockAfterDrag` (default on) the tile is
-  removed after a successful drop; a temp zip is deleted ~60 s later so the receiving app can
-  finish reading it.
+  only, your originals are never moved. Each file stays for **3 successful drops** (`autoCleanAfterDrops`
+  in `config.json`, `0` = never remove) so you can send it to a few places; small dots on the tile show
+  how many are left. A cancelled drag counts nothing. A temp zip is deleted ~60 s after its tile is
+  removed so the receiving app can finish reading it.
 - **Zip**: with tiles selected the button reads *Zip 3* and packs only those; with nothing selected it
   packs everything. Click *Zip*, type a name (the box starts with `Archive_<YYYYMMDD_HHMMSS>` selected;
   Enter creates it, Esc cancels). The zip is written to `%TEMP%\mydock\` only - never next to your
