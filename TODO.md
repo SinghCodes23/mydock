@@ -3,16 +3,22 @@
 Turn each line into a GitHub Issue when you are ready (Issues tab > New issue), then close it from a
 PR by writing `Fixes #12` in the PR description.
 
-## Now: verify Phase 2 on a real PC
-- [ ] Click area: browser tabs left and right of the pill are clickable
-- [ ] Drag a file in: tile with icon, size, name appears
-- [ ] Drag a tile out into Explorer, WhatsApp / Discord, Gmail
-- [ ] Auto-clean removes the tile after a successful drop
-- [ ] Zip: name box, Enter creates it, zip tile appears next to the files, stored only in `%TEMP%\mydock`
-- [ ] Double-click a zip tile renames it
+## Phase 2 verification (tested by you)
+- [x] Click area: only the pill is clickable
+- [x] Drag a file in: tile appears
+- [x] Drag a tile out
+- [x] Zip works, zip tile appears next to the files
+- [x] Idle memory: 3.4 MB
+- [ ] Double-click a zip tile to rename
 - [ ] Snip button stages the screenshot
 - [ ] Clipboard tab keeps the last 5 snippets, click copies
-- [ ] Measure idle Private Working Set in Release (Task Manager > Details) and note it here: ____ MB
+
+## Phase 2.1 (milestone) - dock polish
+- [ ] #1 Select several files with click-and-hold (marquee), drag them out together
+- [ ] #2 Zip only the selected files, everything when nothing is selected
+- [ ] #3 Dock opens only when files are in it (not a slide any more)
+- [ ] #4 Navigation dots become small icons (waiting for the icon preview to be approved)
+- [ ] Follow-up: Snip / Clipboard are unreachable while the dock is empty - give the clipboard its own slide?
 
 ## Phase 3
 - [ ] MediaLyrics: GSMTC session, metadata, play / pause / next / prev, seek

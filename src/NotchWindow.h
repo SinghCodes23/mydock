@@ -2,6 +2,7 @@
 #include <windows.h>
 
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "Config.h"
@@ -55,6 +56,7 @@ private:
         int tile = -1;      // absolute item index
         bool close = false;
         int clip = -1;
+        bool area = false;  // empty space inside the tile area (starts a marquee selection)
     };
 
     static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
@@ -95,6 +97,10 @@ private:
     void OnDockButton(DockBtn b);
     void AfterRemove();
     void ClampScroll();
+    bool ToPillLocal(int x, int y, float& xl, float& yl) const;
+    std::vector<uint32_t> SelectedIds() const;  // in item order
+    void PruneSelection();
+    void UpdateMarquee(int x, int y);
     void ShowContextMenu();
 
     // File Dock actions
@@ -159,7 +165,13 @@ private:
     int flashClip_ = -1;
     int pressTile_ = -1;       // tile pressed, may turn into a drag-out
     POINT pressPt_{};
-    uint32_t dragTileId_ = 0;
+    // selection (item ids) and the click-and-hold rubber-band marquee
+    std::unordered_set<uint32_t> sel_;
+    std::unordered_set<uint32_t> mqBase_;  // selection kept when Ctrl was held at the start
+    bool marquee_ = false;
+    float mqX0_ = 0, mqY0_ = 0, mqX1_ = 0, mqY1_ = 0;  // pill-local DIPs
+    bool pressCtrl_ = false;
+    bool pressWasSelected_ = false;
 
     // inline zip-name editor (0 none, 1 new zip, 2 rename existing zip)
     int editMode_ = 0;

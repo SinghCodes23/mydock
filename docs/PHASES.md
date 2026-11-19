@@ -5,7 +5,8 @@ Each phase = one branch = one pull request. Merge only when it builds and passes
 | Phase | Branch | Scope | Status |
 |---|---|---|---|
 | 1 | `phase-1-notch-core` | CMake, config, notch window, spring physics, context guard (browser click-through, fullscreen video, game dormant, DND), top-edge drop strip | Done, tested |
-| 2 | `phase-2-file-dock` | File Dock: hard priority override, tiles + icons, drag-out, zip with rename, auto-clean, screen snip, clipboard ring | Done, needs testing on a real PC |
+| 2 | `phase-2-file-dock` | File Dock: hard priority override, tiles + icons, drag-out, zip with rename, auto-clean, screen snip, clipboard ring | Done, tested (3.4 MB idle) |
+| 2.1 | `feature/dock-selection` | Marquee multi-select, zip selected, dock only with files; then icon navigation (`feature/nav-icons`) | In progress |
 | 3 | `phase-3-media-audio` | MediaLyrics (GSMTC / Spotify, album art 64x64, equalizer, click-to-redirect, LRCLIB lyrics) + AudioControl (mic mute, live mic dot, output switcher, volume) | Not started |
 | 4 | `phase-4-launcher-clock` | QuickLauncher (Alt+Space) + ClockNotify (timer, stopwatch, pomodoro, Windows / Phone Link notifications) | Not started |
 | 5 | `phase-5-control-app` | `mydock_control.exe`: slide order and toggles, behavior rules, hotkeys, appearance, live config sync | Not started |

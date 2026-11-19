@@ -119,7 +119,10 @@ void NotchWindow::ApplyConfig(const Config& cfg) {
 }
 
 void NotchWindow::RebuildSlides() {
-    slideIds_ = cfg_.EnabledSlides();
+    // The File Dock is never a slide: it opens (exclusively) only while files are staged or dragged in.
+    slideIds_.clear();
+    for (auto& id : cfg_.EnabledSlides())
+        if (id != L"dock") slideIds_.push_back(id);
     slideTitles_.clear();
     for (auto& id : slideIds_) slideTitles_.push_back(TitleFor(id));
     const int n = (int)slideIds_.size();
@@ -307,6 +310,7 @@ void NotchWindow::EnterDormant() {
     pull_ = 0.f;
     ClearHover();
     pressTile_ = -1;
+    marquee_ = false;
     sw_.x = sw_.t = IdleWidth();
     sh_.x = sh_.t = kIdleH;
     sop_.x = sop_.t = 0.f;
@@ -382,10 +386,7 @@ void NotchWindow::OnDrop(std::vector<std::wstring>&& paths) {
 }
 
 // ------------------------------------------------------------------ input
-bool NotchWindow::ActiveIsDock() const {
-    if (DockMode()) return true;
-    return !slideIds_.empty() && slideIndex_ < (int)slideIds_.size() && slideIds_[slideIndex_] == L"dock";
-}
+bool NotchWindow::ActiveIsDock() const { return DockMode(); }
 
 bool NotchWindow::InputDockReady() const {
     if (!expanded_ || !ActiveIsDock()) return false;
@@ -403,6 +404,16 @@ void NotchWindow::OnMouseMove(int x, int y, WPARAM keys) {
     KillTimer(hwnd_, IDT_HOVER_OUT);  // cursor is back on the pill: cancel the collapse debounce
     const float s = dpi_ / 96.f;
 
+    if (marquee_) {
+        if (!(keys & MK_LBUTTON)) {
+            marquee_ = false;
+            if (GetCapture() == hwnd_) ReleaseCapture();
+            Invalidate();
+            return;
+        }
+        UpdateMarquee(x, y);
+        return;
+    }
     if (pressTile_ >= 0) {  // a staged tile is held: becomes a drag-out once the cursor moves far enough
         if (!(keys & MK_LBUTTON)) {
             pressTile_ = -1;
@@ -460,12 +471,49 @@ NotchWindow::DockHit NotchWindow::HitDock(int x, int y) const {
             if (Contains(TileClose(slot), xl, yl)) { h.tile = idx; h.close = true; return h; }
             if (Contains(Tile(slot), xl, yl)) { h.tile = idx; return h; }
         }
+        if (Contains(D2D1_RECT_F{16.f, 40.f, w - 16.f, 131.f}, xl, yl)) h.area = true;
     } else {
         const int n = (int)std::min(shelf_.Clips().size(), FileShelf::kClipSlots);
         for (int i = 0; i < n; ++i)
             if (Contains(ClipRow(w, i), xl, yl)) { h.clip = i; return h; }
     }
     return h;
+}
+
+bool NotchWindow::ToPillLocal(int x, int y, float& xl, float& yl) const {
+    const float s = dpi_ / 96.f;
+    xl = x / s - (kWinW - sw_.x) * 0.5f;
+    yl = y / s;
+    return true;
+}
+
+std::vector<uint32_t> NotchWindow::SelectedIds() const {
+    std::vector<uint32_t> ids;
+    for (const ShelfItem& it : shelf_.Items())
+        if (sel_.count(it.id)) ids.push_back(it.id);
+    return ids;
+}
+
+void NotchWindow::PruneSelection() {
+    for (auto it = sel_.begin(); it != sel_.end();) it = shelf_.IndexOfId(*it) < 0 ? sel_.erase(it) : std::next(it);
+}
+
+void NotchWindow::UpdateMarquee(int x, int y) {
+    float xl, yl;
+    ToPillLocal(x, y, xl, yl);
+    mqX1_ = std::clamp(xl, 16.f, sw_.x - 16.f);
+    mqY1_ = std::clamp(yl, 40.f, 128.f);
+    const float l = std::min(mqX0_, mqX1_), r = std::max(mqX0_, mqX1_);
+    const float t = std::min(mqY0_, mqY1_), b = std::max(mqY0_, mqY1_);
+    sel_ = mqBase_;
+    const auto& items = shelf_.Items();
+    for (int slot = 0; slot < kTiles; ++slot) {
+        const int idx = shelfScroll_ + slot;
+        if (idx >= (int)items.size()) break;
+        const D2D1_RECT_F tile = Tile(slot);
+        if (tile.left < r && tile.right > l && tile.top < b && tile.bottom > t) sel_.insert(items[(size_t)idx].id);
+    }
+    Invalidate();
 }
 
 void NotchWindow::UpdateHover(int x, int y) {
@@ -484,6 +532,7 @@ void NotchWindow::ClampScroll() {
 }
 
 void NotchWindow::AfterRemove() {
+    PruneSelection();
     ClampScroll();
     ClearHover();
     if (shelf_.Empty() && !dragActive_) {  // dock cleared: the normal slide order applies again
@@ -512,10 +561,29 @@ void NotchWindow::OnLButtonDown(int x, int y) {
             shelf_.RemoveAt((size_t)h.tile, true);
             AfterRemove();
         } else {
-            pressTile_ = h.tile;  // may become a drag-out
+            const uint32_t id = shelf_.Items()[(size_t)h.tile].id;
+            pressCtrl_ = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            pressWasSelected_ = sel_.count(id) > 0;
+            if (!pressCtrl_ && !pressWasSelected_) {  // pressing an unselected tile selects just it
+                sel_.clear();
+                sel_.insert(id);
+            }
+            pressTile_ = h.tile;  // click selects, drag moves the whole selection out
             pressPt_ = POINT{x, y};
             SetCapture(hwnd_);
+            Invalidate();
         }
+    } else if (h.area) {  // click-and-hold on empty space: rubber-band selection
+        const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        float xl, yl;
+        ToPillLocal(x, y, xl, yl);
+        mqX0_ = mqX1_ = std::clamp(xl, 16.f, sw_.x - 16.f);
+        mqY0_ = mqY1_ = std::clamp(yl, 40.f, 128.f);
+        mqBase_ = ctrl ? sel_ : std::unordered_set<uint32_t>{};
+        sel_ = mqBase_;
+        marquee_ = true;
+        SetCapture(hwnd_);
+        Invalidate();
     } else if (h.clip >= 0) {
         if (shelf_.CopyClip((size_t)h.clip)) {
             flashClip_ = h.clip;
@@ -544,9 +612,26 @@ void NotchWindow::OnLButtonDblClk(int x, int y) {
 }
 
 void NotchWindow::OnLButtonUp(int, int) {
-    if (pressTile_ >= 0) {  // plain click on a tile: nothing to do
+    if (marquee_) {
+        marquee_ = false;
+        if (GetCapture() == hwnd_) ReleaseCapture();
+        Invalidate();
+        return;
+    }
+    if (pressTile_ >= 0) {  // click without dragging
+        const auto& items = shelf_.Items();
+        if (pressTile_ < (int)items.size()) {
+            const uint32_t id = items[(size_t)pressTile_].id;
+            if (pressCtrl_) {
+                if (!sel_.erase(id)) sel_.insert(id);  // Ctrl+click toggles
+            } else if (pressWasSelected_ && sel_.size() > 1) {
+                sel_.clear();                          // plain click inside a multi-selection narrows it
+                sel_.insert(id);
+            }
+        }
         pressTile_ = -1;
         if (GetCapture() == hwnd_) ReleaseCapture();
+        Invalidate();
         return;
     }
     if (!pressing_) return;
@@ -567,7 +652,7 @@ void NotchWindow::OnDockButton(DockBtn b) {
             ClearHover();
             break;
         case DockBtn::Zip:
-            if (shelf_.HasZippable() && !shelf_.ZipBusy()) {
+            if ((!sel_.empty() || shelf_.HasZippable()) && !shelf_.ZipBusy()) {
                 BeginEdit(1, FileShelf::DefaultZipName(), 0);  // name it first, then Enter creates it
                 return;
             }
@@ -594,26 +679,35 @@ void NotchWindow::OnDockButton(DockBtn b) {
 void NotchWindow::StartDragOut(int idx) {
     const auto& items = shelf_.Items();
     if (draggingOut_ || idx < 0 || idx >= (int)items.size()) return;
-    const std::wstring path = items[(size_t)idx].path;
-    const uint32_t id = items[(size_t)idx].id;  // copied: the list may change while the drag runs
+    const uint32_t pressedId = items[(size_t)idx].id;
+    if (!sel_.count(pressedId)) {  // dragging an unselected tile drags just it (Ctrl keeps the others)
+        if (!pressCtrl_) sel_.clear();
+        sel_.insert(pressedId);
+    }
+    const std::vector<uint32_t> ids = SelectedIds();  // copied: the list may change while the drag runs
+    std::vector<std::wstring> paths;
+    for (uint32_t id : ids) {
+        const int i = shelf_.IndexOfId(id);
+        if (i >= 0) paths.push_back(items[(size_t)i].path);
+    }
+    if (paths.empty()) return;
+
     pressTile_ = -1;
     if (GetCapture() == hwnd_) ReleaseCapture();
     KillTimer(hwnd_, IDT_HOVER_OUT);
     draggingOut_ = true;
-    dragTileId_ = id;
     Invalidate();
 
-    const DWORD effect = FileShelf::DragOut({path});  // modal; works with Explorer, browsers, Discord, WhatsApp...
+    const DWORD effect = FileShelf::DragOut(paths);  // modal; Explorer, browsers, Discord, WhatsApp...
 
     draggingOut_ = false;
-    dragTileId_ = 0;
     tracking_ = false;  // the modal loop swallowed our WM_MOUSELEAVE bookkeeping
     if ((effect & (DROPEFFECT_COPY | DROPEFFECT_MOVE)) && cfg_.autoCleanDockAfterDrag) {
-        const int i = shelf_.IndexOfId(id);
-        if (i >= 0) {
-            shelf_.RemoveAt((size_t)i, false);  // temp zips are deleted ~60 s later, once the target is done reading
-            AfterRemove();
+        for (uint32_t id : ids) {
+            const int i = shelf_.IndexOfId(id);
+            if (i >= 0) shelf_.RemoveAt((size_t)i, false);  // temp zips are deleted ~60 s later
         }
+        AfterRemove();
     }
     if (expanded_ && !CursorOverPill()) ArmCollapse();
     Retarget();
@@ -646,7 +740,8 @@ void NotchWindow::EndEdit(bool commit) {
     SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE);
     if (commit) {
         if (mode == 1) {
-            shelf_.StartZip(editText_);  // empty / invalid name falls back to Archive_<timestamp>
+            shelf_.StartZip(editText_, SelectedIds());  // selected files only; nothing selected = every file
+            sel_.clear();
         } else {
             const int i = shelf_.IndexOfId(editItemId_);
             if (i >= 0) shelf_.RenameZip((size_t)i, editText_);
@@ -716,6 +811,7 @@ void NotchWindow::OnKeyDown(WPARAM vk) {
 }
 
 void NotchWindow::OnShelfChanged(bool added) {
+    PruneSelection();
     ClampScroll();
     if (added) {  // a zip finished or a screenshot was staged: show it
         dockTab_ = 0;
@@ -839,10 +935,13 @@ Scene NotchWindow::BuildScene() const {
         d.hoverClip = hoverClip_;
     }
     d.flashClip = flashClip_;
-    d.dragTile = dragTileId_ ? shelf_.IndexOfId(dragTileId_) : -1;
+    d.selected = &sel_;
+    d.dragging = draggingOut_;
+    d.marquee = marquee_;
+    d.marqueeRect = D2D1_RECT_F{std::min(mqX0_, mqX1_), std::min(mqY0_, mqY1_), std::max(mqX0_, mqX1_), std::max(mqY0_, mqY1_)};
     d.zipBusy = shelf_.ZipBusy();
     d.snipArmed = shelf_.SnipArmed();
-    d.zippable = shelf_.HasZippable();
+    d.zippable = !sel_.empty() || shelf_.HasZippable();
     d.edit = editMode_;
     d.editText = &editText_;
     d.editCaret = editCaret_;
@@ -934,6 +1033,7 @@ LRESULT NotchWindow::Handle(UINT m, WPARAM w, LPARAM l) {
             return 0;
         case WM_CAPTURECHANGED:
             pressTile_ = -1;
+            marquee_ = false;
             if (pressing_) {
                 pressing_ = false;
                 pull_ = 0.f;

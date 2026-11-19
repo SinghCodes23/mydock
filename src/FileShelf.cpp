@@ -388,11 +388,14 @@ bool FileShelf::HasZippable() const {
     return std::any_of(items_.begin(), items_.end(), [](const ShelfItem& s) { return !s.IsZip(); });
 }
 
-bool FileShelf::StartZip(const std::wstring& baseName) {
+bool FileShelf::StartZip(const std::wstring& baseName, const std::vector<uint32_t>& onlyIds) {
     if (zipBusy_ || !notify_) return false;
     auto job = std::make_unique<ZipJob>();
-    for (auto& it : items_)
-        if (!it.IsZip()) job->inputs.push_back(it.path);
+    for (auto& it : items_) {
+        const bool take = onlyIds.empty() ? !it.IsZip()
+                                          : std::find(onlyIds.begin(), onlyIds.end(), it.id) != onlyIds.end();
+        if (take) job->inputs.push_back(it.path);
+    }
     if (job->inputs.empty()) return false;
     std::wstring name = SanitizeName(baseName);
     if (name.empty()) name = DefaultZipName();

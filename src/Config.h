@@ -6,7 +6,7 @@
 namespace mydock {
 
 struct SlideEntry {
-    std::wstring id;  // "music" | "dock" | "controls" | "launcher" | "clock"
+    std::wstring id;  // "music" | "controls" | "launcher" | "clock"  (the dock is never a slide: it opens when files are staged)
     bool enabled = true;
 };
 
