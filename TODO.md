@@ -17,7 +17,7 @@ PR by writing `Fixes #12` in the PR description.
 - [x] #1 Select several files with click-and-hold (marquee), drag them out together
 - [x] #2 Zip only the selected files, everything when nothing is selected
 - [x] #3 Dock opens only when files are in it (not a slide any more)
-- [ ] #4 Navigation dots become small icons (waiting for the icon preview to be approved)
+- [ ] #4 Navigation dots become small icons (approved, built on `feature/nav-icons`, needs your test)
 - [ ] Follow-up: Snip / Clipboard are unreachable while the dock is empty - give the clipboard its own slide?
 
 ## Next up

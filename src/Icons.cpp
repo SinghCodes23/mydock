@@ -1,0 +1,237 @@
+#include "Icons.h"
+
+#include <wrl/client.h>
+
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+
+namespace mydock {
+namespace {
+
+using Microsoft::WRL::ComPtr;
+
+// ---------------------------------------------------------------- path data (24x24 grid)
+std::string F(float v) {
+    char b[24];
+    snprintf(b, sizeof b, "%g", (double)v);
+    return b;
+}
+// Full circle as two arcs.
+std::string Circle(float cx, float cy, float r) {
+    return "M" + F(cx + r) + " " + F(cy) + "a" + F(r) + " " + F(r) + " 0 1 1 " + F(-2 * r) + " 0" + "a" + F(r) + " " + F(r) +
+           " 0 1 1 " + F(2 * r) + " 0 ";
+}
+std::string RRect(float x, float y, float w, float h, float r) {
+    return "M" + F(x + r) + " " + F(y) + "h" + F(w - 2 * r) + "a" + F(r) + " " + F(r) + " 0 0 1 " + F(r) + " " + F(r) + "v" +
+           F(h - 2 * r) + "a" + F(r) + " " + F(r) + " 0 0 1 " + F(-r) + " " + F(r) + "h" + F(-(w - 2 * r)) + "a" + F(r) + " " +
+           F(r) + " 0 0 1 " + F(-r) + " " + F(-r) + "v" + F(-(h - 2 * r)) + "a" + F(r) + " " + F(r) + " 0 0 1 " + F(r) + " " +
+           F(-r) + "z ";
+}
+
+std::string IconData(IconKind k) {
+    switch (k) {
+        case IconKind::Music:
+            return "M9 18V5l12-2v13 " + Circle(6, 18, 3) + Circle(18, 16, 3);
+        case IconKind::Controls:
+            return "M4 8h10 M18 8h2 M4 16h2 M10 16h10 " + Circle(16, 8, 2) + Circle(8, 16, 2);
+        case IconKind::Clock:
+            return Circle(12, 12, 9) + "M12 7v5l3 2";
+        case IconKind::Clipboard:
+            return RRect(8, 2.5f, 8, 4, 1.2f) +
+                   "M16 4.5h1.5a2 2 0 0 1 2 2V19a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2V6.5a2 2 0 0 1 2-2H8 "
+                   "M8.5 12h7 M8.5 16h5";
+        case IconKind::Tray:
+            return "M12 3v10 M8 9.5l4 4 4-4 M4 14v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5";
+        case IconKind::Magnifier:
+            return Circle(11, 11, 7) + "M21 21l-4.3-4.3";
+        case IconKind::Scissors:
+            return Circle(6, 6, 3) + "M8.12 8.12 12 12 M20 4 8.12 15.88 " + Circle(6, 18, 3) + "M14.8 14.8 20 20";
+        case IconKind::Zip:
+            return "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z M14 3v5h5 "
+                   "M12 5.2v1.6 M12 9v1.6 M12 12.8v1.6 " +
+                   Circle(12, 17.4f, 1.9f);
+        case IconKind::Bell:
+            return "M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9 M10.3 21a1.9 1.9 0 0 0 3.4 0";
+        case IconKind::Copy:
+            return RRect(9, 9, 12, 12, 2) + "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1";
+        case IconKind::Clear:
+            return "M3 6h18 M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2 M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6 "
+                   "M10 11v6 M14 11v6";
+        default:
+            return {};
+    }
+}
+
+// ---------------------------------------------------------------- tiny SVG path reader
+bool SkipSep(const char*& p, const char* e) {
+    while (p < e && (std::isspace((unsigned char)*p) || *p == ',')) ++p;
+    return p < e;
+}
+bool Num(const char*& p, const char* e, float& v) {
+    if (!SkipSep(p, e)) return false;
+    char* end = nullptr;
+    const double d = std::strtod(p, &end);
+    if (end == p) return false;
+    p = end;
+    v = (float)d;
+    return true;
+}
+
+}  // namespace
+
+HRESULT BuildIconGeometry(ID2D1Factory1* factory, IconKind kind, ID2D1PathGeometry** out) {
+    if (!factory || !out) return E_INVALIDARG;
+    const std::string d = IconData(kind);
+    if (d.empty()) return E_INVALIDARG;
+
+    ComPtr<ID2D1PathGeometry> geo;
+    HRESULT hr = factory->CreatePathGeometry(&geo);
+    if (FAILED(hr)) return hr;
+    ComPtr<ID2D1GeometrySink> sink;
+    hr = geo->Open(&sink);
+    if (FAILED(hr)) return hr;
+
+    bool open = false;
+    D2D1_POINT_2F cur{0, 0}, start{0, 0}, lastCtl{0, 0};
+    char prevCmd = 0, cmd = 0;
+    const char* p = d.c_str();
+    const char* e = p + d.size();
+
+    auto endFig = [&](bool close) {
+        if (open) {
+            sink->EndFigure(close ? D2D1_FIGURE_END_CLOSED : D2D1_FIGURE_END_OPEN);
+            open = false;
+        }
+    };
+    auto beginAt = [&](D2D1_POINT_2F pt) {
+        endFig(false);
+        sink->BeginFigure(pt, D2D1_FIGURE_BEGIN_HOLLOW);
+        open = true;
+        start = pt;
+    };
+    auto ensure = [&]() {
+        if (!open) beginAt(cur);
+    };
+
+    bool ok = true;
+    while (ok && SkipSep(p, e)) {
+        if (std::isalpha((unsigned char)*p)) cmd = *p++;
+        else if (!cmd) break;
+        const bool rel = std::islower((unsigned char)cmd) != 0;
+        const char C = (char)std::toupper((unsigned char)cmd);
+        float a[7] = {};
+        auto need = [&](int n) {
+            for (int i = 0; i < n; ++i)
+                if (!Num(p, e, a[i])) return false;
+            return true;
+        };
+        const float ox = rel ? cur.x : 0.f, oy = rel ? cur.y : 0.f;
+
+        switch (C) {
+            case 'M': {
+                if (!(ok = need(2))) break;
+                cur = D2D1::Point2F(ox + a[0], oy + a[1]);
+                beginAt(cur);
+                cmd = rel ? 'l' : 'L';  // extra pairs after M are line-tos
+                break;
+            }
+            case 'L': {
+                if (!(ok = need(2))) break;
+                ensure();
+                cur = D2D1::Point2F(ox + a[0], oy + a[1]);
+                sink->AddLine(cur);
+                break;
+            }
+            case 'H': {
+                if (!(ok = need(1))) break;
+                ensure();
+                cur.x = ox + a[0];
+                sink->AddLine(cur);
+                break;
+            }
+            case 'V': {
+                if (!(ok = need(1))) break;
+                ensure();
+                cur.y = oy + a[0];
+                sink->AddLine(cur);
+                break;
+            }
+            case 'C': {
+                if (!(ok = need(6))) break;
+                ensure();
+                const D2D1_POINT_2F c1 = D2D1::Point2F(ox + a[0], oy + a[1]);
+                const D2D1_POINT_2F c2 = D2D1::Point2F(ox + a[2], oy + a[3]);
+                const D2D1_POINT_2F pt = D2D1::Point2F(ox + a[4], oy + a[5]);
+                sink->AddBezier(D2D1::BezierSegment(c1, c2, pt));
+                lastCtl = c2;
+                cur = pt;
+                break;
+            }
+            case 'S': {
+                if (!(ok = need(4))) break;
+                ensure();
+                const bool smooth = (prevCmd == 'C' || prevCmd == 'S');
+                const D2D1_POINT_2F c1 = smooth ? D2D1::Point2F(2 * cur.x - lastCtl.x, 2 * cur.y - lastCtl.y) : cur;
+                const D2D1_POINT_2F c2 = D2D1::Point2F(ox + a[0], oy + a[1]);
+                const D2D1_POINT_2F pt = D2D1::Point2F(ox + a[2], oy + a[3]);
+                sink->AddBezier(D2D1::BezierSegment(c1, c2, pt));
+                lastCtl = c2;
+                cur = pt;
+                break;
+            }
+            case 'A': {
+                if (!(ok = need(7))) break;
+                ensure();
+                const D2D1_POINT_2F pt = D2D1::Point2F(ox + a[5], oy + a[6]);
+                if (a[0] <= 0.f || a[1] <= 0.f) {
+                    sink->AddLine(pt);
+                } else if (pt.x != cur.x || pt.y != cur.y) {
+                    sink->AddArc(D2D1::ArcSegment(pt, D2D1::SizeF(a[0], a[1]), a[2],
+                                                  a[4] > 0.5f ? D2D1_SWEEP_DIRECTION_CLOCKWISE : D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                                                  a[3] > 0.5f ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL));
+                }
+                cur = pt;
+                break;
+            }
+            case 'Z': {
+                endFig(true);
+                cur = start;
+                cmd = 0;
+                break;
+            }
+            default:
+                ok = false;
+                break;
+        }
+        prevCmd = C;
+    }
+    endFig(false);
+    hr = sink->Close();
+    if (FAILED(hr)) return hr;
+    if (!ok) return E_FAIL;
+    *out = geo.Detach();
+    return S_OK;
+}
+
+bool IconForSlide(const std::wstring& id, IconKind& out) {
+    if (id == L"music") out = IconKind::Music;
+    else if (id == L"controls") out = IconKind::Controls;
+    else if (id == L"launcher") out = IconKind::Magnifier;
+    else if (id == L"clock") out = IconKind::Clock;
+    else if (id == L"clipboard") out = IconKind::Clipboard;
+    else return false;
+    return true;
+}
+
+D2D1_COLOR_F AccentForSlide(const std::wstring& id) {
+    if (id == L"music") return D2D1::ColorF(1.00f, 0.36f, 0.54f);
+    if (id == L"controls") return D2D1::ColorF(0.21f, 0.82f, 0.50f);
+    if (id == L"launcher") return D2D1::ColorF(0.30f, 0.72f, 1.00f);
+    if (id == L"clock") return D2D1::ColorF(1.00f, 0.62f, 0.26f);
+    if (id == L"clipboard") return D2D1::ColorF(0.61f, 0.48f, 1.00f);
+    return D2D1::ColorF(1.f, 1.f, 1.f);
+}
+
+}  // namespace mydock

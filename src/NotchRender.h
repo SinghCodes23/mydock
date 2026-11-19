@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "FileShelf.h"
+#include "Icons.h"
 #include "Types.h"
 
 namespace mydock {
@@ -98,6 +99,8 @@ public:
 private:
     void Draw(const Scene& s);
     void DrawDock(float w, float h, float a, const DockScene& d);
+    // Outline icon from the 24x24 grid, centred on (cx, cy) with the given edge length in DIPs.
+    void DrawIcon(IconKind kind, float cx, float cy, float size, D2D1_COLOR_F color, float strokeScale = 1.f);
     void Text(const wchar_t* t, UINT32 n, IDWriteTextFormat* f, const D2D1_RECT_F& r, D2D1_COLOR_F c);
     IDWriteTextFormat* MakeFormat(float size, DWRITE_FONT_WEIGHT w, DWRITE_TEXT_ALIGNMENT a, bool ellipsis);
     ID2D1Bitmap1* Icon(const ShelfItem& it);
@@ -123,6 +126,8 @@ private:
     Ptr<ID2D1BitmapBrush1> noiseBrush_;
     Ptr<IDWriteTextFormat> fLabel_, fTitle_, fSmall_, fRow_, fHdr_, fBtn_, fTile_;
     std::unordered_map<uint32_t, IconEntry> icons_;
+    Ptr<ID2D1PathGeometry> iconGeo_[kIconKinds];  // built on first use
+    Ptr<ID2D1StrokeStyle> iconStroke_;
 
     float dpi_ = 96.f;
     float opacity_ = 1.f;

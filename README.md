@@ -42,6 +42,13 @@ empty dock you see your normal slides.
 - Temp zips / snips are removed when you remove the tile, press *Clear*, quit, or (stale ones)
   at the next start.
 
+## Navigation icons
+
+The dots under each slide are now small outline icons drawn as Direct2D paths (`src/Icons.cpp`, no image
+files). The active one is larger, tinted with its slide's accent colour and ringed by a ripple that pulses
+while the slide changes. The full icon set (scissors, zip, clipboard, bell, copy, clear, tray, magnifier)
+is already in the module for the next phases.
+
 ## Phase 1 test list
 
 1. Hover expands (250 ms), leaving collapses after 300 ms. `"expandOnHover": false` = click.
