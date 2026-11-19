@@ -1,0 +1,23 @@
+# Build output
+build/
+out/
+cmake-build-*/
+x64/
+Debug/
+Release/
+
+# Visual Studio / CMake local state
+.vs/
+.vscode/
+*.user
+*.suo
+*.vcxproj.user
+CMakeUserPresets.json
+CMakeSettings.json
+.cache/
+compile_commands.json
+
+# Never commit your personal settings or temp files
+config.json
+*.zip
+*.log

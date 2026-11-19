@@ -1,0 +1,54 @@
+#pragma once
+// Shared by mydock.exe and mydock_control.exe.
+#include <string>
+#include <vector>
+
+namespace mydock {
+
+struct SlideEntry {
+    std::wstring id;  // "music" | "dock" | "controls" | "launcher" | "clock"
+    bool enabled = true;
+};
+
+struct Config {
+    // Behavior
+    bool expandOnHover = true;
+    int hoverDelayMs = 250;  // 100..500
+    bool browserClickThrough = true;
+    bool gameDormantMode = true;
+    std::vector<std::wstring> browserExes;  // lowercase file names
+    std::vector<std::wstring> mediaExes;    // fullscreen allowlist (video players)
+    std::vector<std::wstring> gameExes;     // user-added games (dormant while foreground)
+
+    // Slides (order = left-to-right scroll order; first enabled = Slide #1)
+    std::vector<SlideEntry> slides;
+
+    // Music / dock / hotkeys
+    bool showLyricsOnMinimizedDock = false;
+    bool autoCleanDockAfterDrag = true;
+    bool showTimerOnMinimizedDock = false;
+    std::wstring launcherHotkey = L"Alt+Space";
+    std::wstring micMuteHotkey = L"Ctrl+Alt+M";
+
+    // Appearance / placement
+    int monitorIndex = 0;  // 0 = primary
+    int offsetX = 0;       // DIPs, + = right of monitor center
+    std::wstring theme = L"matte";  // "matte" | "albumTint"
+    bool uiSounds = false;
+
+    Config();  // fills defaults (browser list, slide order)
+
+    std::vector<std::wstring> EnabledSlides() const;
+
+    // %AppData%\mydock\config.json
+    static std::wstring Path();
+    // Missing file => defaults are written and true is returned.
+    // Unreadable / malformed file => false and *this is left untouched.
+    bool Load();
+    // Atomic (temp file + replace). Does not signal the event.
+    bool Save() const;
+};
+
+inline constexpr const wchar_t* kConfigEventName = L"Local\\MyDockConfigChanged";
+
+}  // namespace mydock
