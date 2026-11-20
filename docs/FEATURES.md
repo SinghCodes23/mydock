@@ -7,6 +7,9 @@ Legend: [x] built, [ ] planned. Phase numbers match `docs/PHASES.md`.
 - [x] Click area limited to the pill; browser click-through; fullscreen video fade; game dormant; DND flag
 - [x] Top-edge drop strip
 - [x] File dock: drag in / out, zip with rename, marquee select, zip selected, dock only with files
+- [x] Multi-drop: a file leaves the dock after 3 successful drag-outs, dots on the tile show drops left
+- [x] Navigation icons (white lit active icon, dull grey others) replace the dots
+- [x] Notification visuals (test via right-click): bell only when the list has items, soft orange corner glow while unread, Do Not Disturb = small swing + orange ball with glow, count when 2+ unread
 
 ## Phase 2.2 - Clipboard + Shelf slide
 - [ ] Slides: Media, Control Centre, Clock, Clipboard (dock and launcher slides removed)
@@ -17,14 +20,13 @@ Legend: [x] built, [ ] planned. Phase numbers match `docs/PHASES.md`.
 - [ ] Clipboard: 20 items, images at full pixel size (PNG on disk, thumbnails in RAM, ~100 MB cap), pinning, click = paste into the app you were using, Ctrl+Alt+V opens the slide, exclude-apps list, pause button, never records password-manager copies
 - [ ] Snip in a shared header (scissors icon) + hotkey; Zip uses a zipper-file icon
 - [ ] Right-click menus: shelf file (open, show in folder, copy path, remove, rename zip, zip selected), clipboard item (pin, paste plain text, delete, don't record this app)
-- [ ] Nav dots become icons (issue #4), bell top-right on every slide
-- [ ] Multi-drop: a file leaves after 3 drops (issue #5, quick fix first)
+- [ ] Bell top-right on every slide
 
 ## Phase 2.2a - Animation engine + look
 - [ ] Display-synced frame clock (only while animating), smooth pill morph (width, height, corner radius), tuned springs (bouncy expand, quick collapse), reduce-motion support, speed slider (control app)
 - [ ] Pure black pill, translucent glass panels, accent colour per slide
 - [ ] Drop box: ripple on drop, tile landing bounce, empty-drag state (marching border, cursor glow, "Drop 3 files")
-- [ ] "Motion lab" HTML preview to tune the numbers before the C++
+- [x] "Motion lab" HTML preview to tune the numbers before the C++ (published as an artifact)
 
 ## Phase 2.3 - Pill states + shared plumbing
 - [ ] Idle pill shows HH:MM in the flush-top notch shape; digits roll each minute; hover shows large time + date

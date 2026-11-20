@@ -871,6 +871,11 @@ void NotchWindow::OnWheel(int delta, bool horizontal, bool shift) {
 void NotchWindow::ShowContextMenu() {
     HWND prev = GetForegroundWindow();
     HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING | (userDnd_ ? MF_CHECKED : 0), 2, L"Do Not Disturb");
+    AppendMenuW(m, MF_STRING, 3, L"Test notification");
+    AppendMenuW(m, MF_STRING | (unread_ ? 0 : MF_GRAYED), 4, L"Mark all read");
+    AppendMenuW(m, MF_STRING | (notifHist_ ? 0 : MF_GRAYED), 5, L"Clear notifications");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, 1, L"Quit mydock");
     POINT p;
     GetCursorPos(&p);
@@ -880,12 +885,74 @@ void NotchWindow::ShowContextMenu() {
     PostMessageW(hwnd_, WM_NULL, 0, 0);
     if (prev && prev != hwnd_ && IsWindow(prev)) SetForegroundWindow(prev);  // give focus back
     if (id == 1) PostQuitMessage(0);
+    else if (id == 2) { userDnd_ = !userDnd_; StartAnim(); Invalidate(); }
+    else if (id == 3) NotifyArrived();
+    else if (id == 4) MarkNotifsRead();
+    else if (id == 5) ClearNotifs();
+}
+
+// ------------------------------------------------------------------ notification visuals
+void NotchWindow::NotifyArrived() {
+    ++unread_;
+    notifHist_ = true;
+    QueryPerformanceCounter(&notifT0_);
+    StartAnim();
+}
+
+void NotchWindow::MarkNotifsRead() {
+    unread_ = 0;
+    StartAnim();
+}
+
+void NotchWindow::ClearNotifs() {
+    unread_ = 0;
+    notifHist_ = false;
+    StartAnim();
+}
+
+float NotchWindow::NotifAge() const {
+    static const double freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return (double)f.QuadPart; }();
+    if (notifT0_.QuadPart == 0) return 1e6f;
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return (float)((double)(now.QuadPart - notifT0_.QuadPart) / freq);
+}
+
+// Gentle on purpose: a soft pulse on arrival that settles to a faint warm tint (never a spotlight).
+float NotchWindow::GlowTarget() const {
+    if (unread_ <= 0 || NotifDnd()) return 0.f;
+    const float t = NotifAge();
+    // Each extra unread notification adds a clear step of light: 0.14, 0.21, 0.28, 0.35, 0.42, capped at 0.45.
+    const float steady = std::min(0.14f + 0.07f * (float)(unread_ - 1), 0.45f);
+    const float pulse = std::min(steady + 0.22f, 0.6f);  // the arrival flash rides above the steady level
+    const float u = std::clamp(t / 0.4f, 0.f, 1.f);
+    const float rise = u * u * (3.f - 2.f * u);
+    return (steady + (pulse - steady) * std::exp(-t / 0.7f)) * rise;
+}
+
+// Damped swing: 22 degrees, 3 swings per second, settles fast. Do Not Disturb swings at 40 %.
+float NotchWindow::BellSwing() const {
+    const float t = NotifAge();
+    if (unread_ <= 0 || t > 1.6f) return 0.f;
+    const float amp = 22.f * (NotifDnd() ? 0.4f : 1.f);
+    return amp * std::exp(-3.8f * t) * std::sin(6.2831853f * 3.f * t) * 0.0174533f;
+}
+
+bool NotchWindow::NotifBusy() const {
+    return std::fabs(GlowTarget() - glow_) >= 0.002f || (unread_ > 0 && NotifAge() <= 3.5f);
+}
+
+bool NotchWindow::StepNotif(float dt) {
+    const float target = GlowTarget();
+    glow_ += (target - glow_) * (1.f - std::exp(-dt / 0.10f));
+    if (std::fabs(target - glow_) < 0.002f) glow_ = target;
+    return NotifBusy();
 }
 
 // ------------------------------------------------------------------ animation / drawing
 void NotchWindow::StartAnim() {
     if (dormant_ || !hwnd_) return;
-    const bool moving = !(sw_.Settled() && sh_.Settled() && sop_.Settled() && sslide_.Settled());
+    const bool moving = !(sw_.Settled() && sh_.Settled() && sop_.Settled() && sslide_.Settled()) || NotifBusy();
     if (!moving) {
         if (!animating_) RenderNow();
         return;
@@ -910,6 +977,7 @@ void NotchWindow::OnAnimTick() {
     moving |= sh_.Step(dt);
     moving |= sop_.Step(dt);
     moving |= sslide_.Step(dt);
+    moving |= StepNotif(dt);
     RenderNow();
 
     if (!moving) {  // velocity is zero everywhere: stop the render loop completely
@@ -932,6 +1000,11 @@ Scene NotchWindow::BuildScene() const {
     s.dragHot = dragActive_;
     s.mic = mic_;
     s.timerText = &timerText_;
+    s.unread = unread_;
+    s.notifHist = notifHist_;
+    s.dnd = NotifDnd();
+    s.glow = glow_;
+    s.bellRot = BellSwing();
 
     DockScene& d = s.dock;
     d.items = &shelf_.Items();

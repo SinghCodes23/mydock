@@ -45,8 +45,8 @@ empty dock you see your normal slides.
 ## Navigation icons
 
 The dots under each slide are now small outline icons drawn as Direct2D paths (`src/Icons.cpp`, no image
-files). The active one is larger, tinted with its slide's accent colour and ringed by a ripple that pulses
-while the slide changes. The full icon set (scissors, zip, clipboard, bell, copy, clear, tray, magnifier)
+files). Idle icons are dull grey; the active one is slightly larger and "lit": a soft halo, the line in its
+slide's accent colour and a bright thin core, plus one small ripple that fades before it reaches the next icon. The full icon set (scissors, zip, clipboard, bell, copy, clear, tray, magnifier)
 is already in the module for the next phases.
 
 ## Phase 1 test list

@@ -119,7 +119,7 @@ IDWriteTextFormat* Renderer::MakeFormat(float size, DWRITE_FONT_WEIGHT w, DWRITE
 
 void Renderer::Release() {
     if (dc_) dc_->SetTarget(nullptr);
-    noiseBrush_.Reset(); noise_.Reset(); brush_.Reset();
+    noiseBrush_.Reset(); noise_.Reset(); glowBrush_.Reset(); brush_.Reset();
     icons_.clear();
     for (auto& g : iconGeo_) g.Reset();
     iconStroke_.Reset();
@@ -187,6 +187,17 @@ void Renderer::Draw(const Scene& s) {
         dc_->FillRoundedRectangle(rr, noiseBrush_.Get());
     }
 
+    // Notification light: a soft warm glow from the top-right corner (where the bell sits). Filling the pill
+    // itself with the gradient clips it to the pill shape for free.
+    if (s.glow > 0.003f && EnsureGlow()) {
+        const float gr = (44.f + 34.f * Clamp01(s.progress)) * (1.f + 0.08f * (float)std::min(std::max(s.unread - 1, 0), 4));
+        glowBrush_->SetCenter(D2D1::Point2F(x0 + w - 16.f, 2.f));
+        glowBrush_->SetRadiusX(gr);
+        glowBrush_->SetRadiusY(gr);
+        glowBrush_->SetOpacity(s.glow);
+        dc_->FillRoundedRectangle(rr, glowBrush_.Get());
+    }
+
     // 1px inner specular border (rgba 255,255,255,0.12), brighter while a file drag is over us.
     D2D1_ROUNDED_RECT inner{D2D1::RectF(x0 + 0.5f, -r, x0 + w - 0.5f, h - 0.5f), r - 0.5f, r - 0.5f};
     brush_->SetColor(White(s.dragHot ? 0.38f : 0.12f));
@@ -195,26 +206,56 @@ void Renderer::Draw(const Scene& s) {
     // Content is laid out in pill-local coordinates.
     dc_->SetTransform(D2D1::Matrix3x2F::Translation(x0, 0));
 
+    // Do Not Disturb: a small orange ball with its own soft glow under it.
+    auto ball = [&](float bx, float by, float a) {
+        if (EnsureGlow()) {
+            glowBrush_->SetCenter(D2D1::Point2F(bx, by));
+            glowBrush_->SetRadiusX(9.f);
+            glowBrush_->SetRadiusY(9.f);
+            glowBrush_->SetOpacity(0.55f * a);
+            dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(bx, by), 9.f, 9.f), glowBrush_.Get());
+        }
+        brush_->SetColor(D2D1::ColorF(1.f, 0.54f, 0.17f, a));
+        dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(bx, by), 2.8f, 2.8f), brush_.Get());
+    };
+    const bool showBell = s.unread > 0 || s.notifHist;  // expanded view: bright when unread, dim for older items
+    const bool idleBell = s.unread > 0;                 // idle pill: only while something is unread
+
     // ---- idle label
     const float idleA = Clamp01(1.f - s.progress * 2.5f);
     if (idleA > 0.01f) {
         const bool hasTimer = s.timerText && !s.timerText->empty();
-        const float labelRight = hasTimer ? w - 62.f : w;
+        const float pad = idleBell ? 16.f : 0.f;  // room for the bell on the right
+        const float labelRight = hasTimer ? w - 62.f - pad : w;
         const float labelLeft = hasTimer ? 0.f : 0.f;
         Text(L"mydock", 6, fLabel_.Get(), D2D1::RectF(labelLeft, 0, labelRight, h), White(0.92f * idleA));
         if (hasTimer)
             Text(s.timerText->c_str(), (UINT32)s.timerText->size(), fBtn_.Get(),
-                 D2D1::RectF(w - 66.f, 0, w - 22.f, h), White(0.8f * idleA));
+                 D2D1::RectF(w - 66.f - pad, 0, w - 22.f - pad, h), White(0.8f * idleA));
         if (s.mic != MicState::None) {
             brush_->SetColor(s.mic == MicState::Active ? D2D1::ColorF(0.204f, 0.78f, 0.349f, idleA)
                                                        : D2D1::ColorF(1.f, 0.27f, 0.227f, idleA));
-            dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(w - 14.f, h * 0.5f), 3.5f, 3.5f), brush_.Get());
+            dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(w - 14.f - pad, h * 0.5f), 3.5f, 3.5f), brush_.Get());
+        }
+        if (idleBell) {
+            DrawIcon(IconKind::Bell, w - 17.f, h * 0.5f, 12.f, White(0.9f * idleA), 1.f, s.bellRot, 12.f, 3.f);
+            if (s.dnd) ball(w - 11.f, h * 0.5f - 6.f, idleA);
         }
     }
 
     // ---- expanded content
     const float expA = Clamp01((s.progress - 0.45f) / 0.55f);
     if (expA > 0.01f) {
+        if (showBell && !s.dockOverride) {  // bell, top right of every expanded slide
+            const bool unread = s.unread > 0;
+            DrawIcon(IconKind::Bell, w - 22.f, 20.f, 14.f, White((unread ? 0.92f : 0.45f) * expA), 1.f, s.bellRot, 12.f, 3.f);
+            if (unread && s.dnd) ball(w - 16.f, 13.f, expA);
+            if (s.unread > 1) {
+                wchar_t n[8];
+                swprintf_s(n, L"%d", s.unread > 99 ? 99 : s.unread);
+                Text(n, (UINT32)wcslen(n), fSmall_.Get(), D2D1::RectF(w - 48.f, 11.f, w - 33.f, 29.f), White(0.65f * expA));
+            }
+        }
         if (s.dockOverride) {
             DrawDock(w, h, expA, s.dock);
         } else {
@@ -278,7 +319,19 @@ void Renderer::Draw(const Scene& s) {
 
 
 // ------------------------------------------------------------------ icons
-void Renderer::DrawIcon(IconKind kind, float cx, float cy, float size, D2D1_COLOR_F color, float strokeScale) {
+bool Renderer::EnsureGlow() {
+    if (glowBrush_) return true;
+    if (!dc_) return false;
+    const D2D1_GRADIENT_STOP st[3] = {{0.f, D2D1::ColorF(1.f, 0.54f, 0.17f, 1.f)},
+                                      {0.45f, D2D1::ColorF(1.f, 0.54f, 0.17f, 0.4f)},
+                                      {1.f, D2D1::ColorF(1.f, 0.54f, 0.17f, 0.f)}};
+    Ptr<ID2D1GradientStopCollection> coll;
+    if (FAILED(dc_->CreateGradientStopCollection(st, 3, &coll))) return false;
+    return SUCCEEDED(dc_->CreateRadialGradientBrush(
+        D2D1::RadialGradientBrushProperties(D2D1::Point2F(0.f, 0.f), D2D1::Point2F(0.f, 0.f), 40.f, 40.f), coll.Get(), &glowBrush_));
+}
+
+void Renderer::DrawIcon(IconKind kind, float cx, float cy, float size, D2D1_COLOR_F color, float strokeScale, float rot, float ox, float oy) {
     const int ix = (int)kind;
     if (ix < 0 || ix >= kIconKinds || !dc_ || !d2dFactory_) return;
     if (!iconGeo_[ix] && FAILED(BuildIconGeometry(d2dFactory_.Get(), kind, &iconGeo_[ix]))) return;
@@ -290,7 +343,10 @@ void Renderer::DrawIcon(IconKind kind, float cx, float cy, float size, D2D1_COLO
     const float sc = size / 24.f;
     D2D1_MATRIX_3X2_F saved;
     dc_->GetTransform(&saved);
-    dc_->SetTransform(D2D1::Matrix3x2F::Scale(sc, sc) * D2D1::Matrix3x2F::Translation(cx - size * 0.5f, cy - size * 0.5f) * saved);
+    // Move the pivot (ox, oy) to the origin, rotate, scale, then put the icon's centre at (cx, cy).
+    dc_->SetTransform(D2D1::Matrix3x2F::Translation(-ox, -oy) * D2D1::Matrix3x2F::Rotation(rot * 57.29578f) *
+                      D2D1::Matrix3x2F::Scale(sc, sc) *
+                      D2D1::Matrix3x2F::Translation(cx + (ox - 12.f) * sc, cy + (oy - 12.f) * sc) * saved);
     brush_->SetColor(color);
     dc_->DrawGeometry(iconGeo_[ix].Get(), brush_.Get(), kIconStroke * strokeScale, iconStroke_.Get());
     dc_->SetTransform(saved);
