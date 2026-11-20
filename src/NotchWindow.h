@@ -103,6 +103,17 @@ private:
     void UpdateMarquee(int x, int y);
     void ShowContextMenu();
 
+    // notification visuals (the real source arrives in Phase 4; the right-click menu can test them)
+    void NotifyArrived();
+    void MarkNotifsRead();
+    void ClearNotifs();
+    float NotifAge() const;     // seconds since the last arrival
+    bool NotifDnd() const { return userDnd_ || guard_.dnd; }
+    float GlowTarget() const;
+    float BellSwing() const;
+    bool NotifBusy() const;
+    bool StepNotif(float dt);
+
     // File Dock actions
     void StartDragOut(int itemIndex);
     void BeginEdit(int mode, const std::wstring& text, uint32_t itemId);
@@ -133,6 +144,13 @@ private:
     RECT rgn_{-1, -1, -1, -1};  // last window region applied (pill rect, client px)
 
     Spring sw_, sh_, sop_, sslide_;
+
+    // notifications
+    int unread_ = 0;
+    bool notifHist_ = false;    // the list has items (unread or read)
+    bool userDnd_ = false;      // Do Not Disturb toggled by the user
+    LARGE_INTEGER notifT0_{};   // QPC time of the last arrival (0 = none yet)
+    float glow_ = 0.f;          // smoothed corner-glow strength
     bool animating_ = false;
     LARGE_INTEGER lastTick_{};
 

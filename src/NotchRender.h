@@ -82,6 +82,12 @@ struct Scene {
     DockScene dock;
     MicState mic = MicState::None;
     const std::wstring* timerText = nullptr;
+    // notifications (visual state only)
+    int unread = 0;             // unread notifications
+    bool notifHist = false;     // the list holds older items (dim bell)
+    bool dnd = false;           // Do Not Disturb: orange ball instead of the corner glow
+    float glow = 0.f;           // corner glow strength 0..~0.35
+    float bellRot = 0.f;        // bell swing, radians
 };
 
 class Renderer {
@@ -100,7 +106,9 @@ private:
     void Draw(const Scene& s);
     void DrawDock(float w, float h, float a, const DockScene& d);
     // Outline icon from the 24x24 grid, centred on (cx, cy) with the given edge length in DIPs.
-    void DrawIcon(IconKind kind, float cx, float cy, float size, D2D1_COLOR_F color, float strokeScale = 1.f);
+    void DrawIcon(IconKind kind, float cx, float cy, float size, D2D1_COLOR_F color, float strokeScale = 1.f,
+                  float rot = 0.f, float ox = 12.f, float oy = 12.f);  // rot: radians about (ox, oy) in 24-grid units
+    bool EnsureGlow();
     void Text(const wchar_t* t, UINT32 n, IDWriteTextFormat* f, const D2D1_RECT_F& r, D2D1_COLOR_F c);
     IDWriteTextFormat* MakeFormat(float size, DWRITE_FONT_WEIGHT w, DWRITE_TEXT_ALIGNMENT a, bool ellipsis);
     ID2D1Bitmap1* Icon(const ShelfItem& it);
@@ -124,6 +132,7 @@ private:
     Ptr<ID2D1SolidColorBrush> brush_;
     Ptr<ID2D1Bitmap1> noise_;
     Ptr<ID2D1BitmapBrush1> noiseBrush_;
+    Ptr<ID2D1RadialGradientBrush> glowBrush_;  // warm orange, centre -> clear
     Ptr<IDWriteTextFormat> fLabel_, fTitle_, fSmall_, fRow_, fHdr_, fBtn_, fTile_;
     std::unordered_map<uint32_t, IconEntry> icons_;
     Ptr<ID2D1PathGeometry> iconGeo_[kIconKinds];  // built on first use

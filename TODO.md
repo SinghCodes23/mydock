@@ -17,11 +17,11 @@ PR by writing `Fixes #12` in the PR description.
 - [x] #1 Select several files with click-and-hold (marquee), drag them out together
 - [x] #2 Zip only the selected files, everything when nothing is selected
 - [x] #3 Dock opens only when files are in it (not a slide any more)
-- [ ] #4 Navigation dots become small icons (approved, built on `feature/nav-icons`, needs your test)
+- [x] #4 Navigation dots become small icons (white lit active icon, dull grey others)
 - [ ] Follow-up: Snip / Clipboard are unreachable while the dock is empty - give the clipboard its own slide?
 
 ## Next up
-- [ ] #5 Multi-drop: a file leaves the dock after 3 successful drag-outs (branch `feature/multi-drop`)
+- [x] #5 Multi-drop: a file leaves the dock after 3 successful drag-outs (branch `feature/multi-drop`)
 - [ ] Phase 2.2a animation engine (+ motion lab preview)
 - [ ] Phase 2.2 clipboard + shelf slide (see docs/FEATURES.md)
 
