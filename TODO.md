@@ -23,7 +23,19 @@ PR by writing `Fixes #12` in the PR description.
 ## Next up
 - [x] #5 Multi-drop: a file leaves the dock after 3 successful drag-outs (branch `feature/multi-drop`)
 - [ ] Phase 2.2a animation engine (+ motion lab preview)
-- [ ] Phase 2.2 clipboard + shelf slide (see docs/FEATURES.md)
+- [x] Phase 2.2 clipboard + shelf slide: structure, split, select, clipboard rebuild + right-click menus (built)
+
+## Deferred (from testing, do later)
+- [ ] Hover-to-expand on the pill itself does not work (even with the desktop in front); revisit with the master Control Centre. Browser top strip works.
+- [ ] Pill grows 4-5 px when the cursor approaches, so the user knows a click expands it
+- [ ] Notification click-to-open-app feels annoying; rethink (maybe click opens the list, a second action opens the app)
+- [ ] Test the notification chip in the open notch (needs hover/expand)
+- [ ] Badge colour decision (plain white for now)
+- [ ] LAST: the user's 2-3 notification improvements (not given yet) + the badge colour; ask for them when everything else is done
+- [ ] Cleanup: remove the inert split-view plumbing (Deck regions, view_, sview_) now that the clipboard is a panel
+- [ ] Optional: flared (concave) top corners on the pill so it melts into the screen edge, like a hardware notch
+- [ ] Hinge motion on the touchpad (not reproduced by the user; left as is)
+- [ ] Keyboard shortcuts to move through the deck (Ctrl+Alt+Left/Right)
 
 ## Phase 3
 - [ ] MediaLyrics: GSMTC session, metadata, play / pause / next / prev, seek

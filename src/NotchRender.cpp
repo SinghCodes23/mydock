@@ -119,7 +119,8 @@ IDWriteTextFormat* Renderer::MakeFormat(float size, DWRITE_FONT_WEIGHT w, DWRITE
 
 void Renderer::Release() {
     if (dc_) dc_->SetTarget(nullptr);
-    noiseBrush_.Reset(); noise_.Reset(); glowBrush_.Reset(); spotBrush_.Reset(); for (auto& d : dashStyle_) d.Reset(); brush_.Reset();
+    noiseBrush_.Reset(); noise_.Reset(); glowBrush_.Reset(); spotBrush_.Reset(); fadeBrush_.Reset(); clipThumbs_.clear(); for (auto& d : dashStyle_) d.Reset(); brush_.Reset();
+    clockDigitW_ = clockColonW_ = 0.f;
     icons_.clear();
     appIcons_.clear();
     for (auto& g : iconGeo_) g.Reset();
@@ -230,7 +231,10 @@ void Renderer::Draw(const Scene& s) {
         const float labelRight = hasTimer ? w - 62.f - pad : w;
         const float labelLeft = hasTimer ? 0.f : 0.f;
         const float quiet = 1.f;  // the label and files badge stay; the pill grows around them
-        Text(L"mydock", 6, fLabel_.Get(), D2D1::RectF(labelLeft, 0, labelRight, h), White(0.92f * idleA * quiet));
+        if (s.clockText && !s.clockText->empty())
+            DrawClock(labelLeft, labelRight, h, *s.clockText, s.clockPrev ? *s.clockPrev : std::wstring(), s.clockRoll, idleA * quiet);
+        else
+            Text(L"mydock", 6, fLabel_.Get(), D2D1::RectF(labelLeft, 0, labelRight, h), White(0.92f * idleA * quiet));
         const float L = s.idleExt * 0.5f;  // growth on each side: the logo lives in the left part, the bell in the right
         if (s.shelfCount > 0) {  // staged files: a tray icon with its count as a badge on the icon's corner
             const float ta = idleA * quiet;
@@ -285,7 +289,7 @@ void Renderer::Draw(const Scene& s) {
     }
 
     // ---- expanded content
-    const float expAll = Clamp01((s.progress - 0.45f) / 0.55f);
+    const float expAll = Clamp01((s.progress - 0.45f) / 0.55f) * Clamp01(s.contentGate);
     const float expA = expAll * (1.f - s.notifOpen);  // slides fade out while the list is open
     if (expAll > 0.01f) {
         if (showBell) {  // bell, top right of every expanded slide
@@ -312,7 +316,13 @@ void Renderer::Draw(const Scene& s) {
                     const float shift = d * w * 0.55f;
                     if (ids && i < (int)ids->size() && (*ids)[i] == L"clipboard") {
                         dc_->SetTransform(D2D1::Matrix3x2F::Translation(x0 + shift, 0));
-                        DrawDock(w, h, a, s.dock);
+                        DrawDock(w, h, a * (1.f - s.dock.clipOpen), s.dock);
+                        if (s.dock.clipOpen > 0.01f) {  // the clipboard panel fades in over the shelf, like the notification list
+                            DockScene pd = s.dock;
+                            pd.view = 0.f;
+                            pd.panel = true;
+                            DrawDock(w, h, a * s.dock.clipOpen, pd);
+                        }
                         dc_->SetTransform(D2D1::Matrix3x2F::Translation(x0, 0));
                         continue;
                     }
@@ -454,6 +464,67 @@ bool Renderer::EnsureSpot() {
         D2D1::RadialGradientBrushProperties(D2D1::Point2F(0.f, 0.f), D2D1::Point2F(0.f, 0.f), 95.f, 95.f), coll.Get(), &spotBrush_));
 }
 
+// A strip that goes from the pill's matte black (opaque) to clear. toRight: opaque on the right edge.
+// The idle clock. Every character sits in a fixed cell (digits are all the same width), so nothing jumps; a digit that
+// changes rolls: the old one slides up and fades, the new one rises from below.
+void Renderer::DrawClock(float x0, float x1, float h, const std::wstring& cur, const std::wstring& prev, float roll, float a) {
+    if (!dw_ || !fLabel_) return;
+    auto measure = [&](wchar_t ch) {
+        const wchar_t s[2] = {ch, 0};
+        Ptr<IDWriteTextLayout> l;
+        DWRITE_TEXT_METRICS tm{};
+        if (SUCCEEDED(dw_->CreateTextLayout(s, 1, fLabel_.Get(), 100.f, 30.f, &l)) && SUCCEEDED(l->GetMetrics(&tm))) return tm.widthIncludingTrailingWhitespace;
+        return 8.f;
+    };
+    if (clockDigitW_ <= 0.f) {
+        clockDigitW_ = std::max(measure(L'0'), measure(L'8'));
+        clockColonW_ = measure(L':');
+    }
+    float total = 0.f;
+    for (wchar_t c : cur) total += iswdigit(c) ? clockDigitW_ : clockColonW_;
+    float x = (x0 + x1) * 0.5f - total * 0.5f;
+    const float e = 1.f - (1.f - Clamp01(roll)) * (1.f - Clamp01(roll)) * (1.f - Clamp01(roll));  // ease out
+    for (size_t i = 0; i < cur.size(); ++i) {
+        const wchar_t c = cur[i];
+        const float cw = iswdigit(c) ? clockDigitW_ : clockColonW_;
+        const bool changed = roll < 1.f && i < prev.size() && prev[i] != c;
+        if (changed) {
+            const wchar_t o = prev[i];
+            Text(&o, 1, fLabel_.Get(), D2D1::RectF(x, -e * 9.f, x + cw, h - e * 9.f), White(0.92f * a * (1.f - e)));
+            Text(&c, 1, fLabel_.Get(), D2D1::RectF(x, (1.f - e) * 9.f, x + cw, h + (1.f - e) * 9.f), White(0.92f * a * e));
+        } else {
+            Text(&c, 1, fLabel_.Get(), D2D1::RectF(x, 0.f, x + cw, h), White(0.92f * a));
+        }
+        x += cw;
+    }
+}
+
+bool Renderer::EnsureFade() {
+    if (fadeBrush_) return true;
+    if (!dc_) return false;
+    const D2D1_GRADIENT_STOP st[2] = {{0.f, D2D1::ColorF(0.039f, 0.039f, 0.043f, 0.f)}, {1.f, D2D1::ColorF(0.039f, 0.039f, 0.043f, 1.f)}};
+    Ptr<ID2D1GradientStopCollection> coll;
+    if (FAILED(dc_->CreateGradientStopCollection(st, 2, &coll))) return false;
+    return SUCCEEDED(dc_->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(D2D1::Point2F(0.f, 0.f), D2D1::Point2F(1.f, 0.f)),
+                                                    coll.Get(), &fadeBrush_));
+}
+
+void Renderer::EdgeFade(float x0, float x1, float y0, float y1, bool toRight, float a) {
+    if (x1 - x0 < 1.f || a <= 0.01f || !EnsureFade()) return;
+    fadeBrush_->SetStartPoint(D2D1::Point2F(toRight ? x0 : x1, 0.f));
+    fadeBrush_->SetEndPoint(D2D1::Point2F(toRight ? x1 : x0, 0.f));
+    fadeBrush_->SetOpacity(Clamp01(a));
+    dc_->FillRectangle(D2D1::RectF(x0, y0, x1, y1), fadeBrush_.Get());
+}
+
+void Renderer::EdgeFadeV(float x0, float x1, float y0, float y1, bool toBottom, float a) {
+    if (y1 - y0 < 1.f || a <= 0.01f || !EnsureFade()) return;
+    fadeBrush_->SetStartPoint(D2D1::Point2F(0.f, toBottom ? y0 : y1));
+    fadeBrush_->SetEndPoint(D2D1::Point2F(0.f, toBottom ? y1 : y0));
+    fadeBrush_->SetOpacity(Clamp01(a));
+    dc_->FillRectangle(D2D1::RectF(x0, y0, x1, y1), fadeBrush_.Get());
+}
+
 // Dashed stroke whose pattern is shifted by time (about 14 px/s). One style per offset step, created on demand.
 ID2D1StrokeStyle* Renderer::DashStyle(float timeSec) {
     constexpr int N = 20;
@@ -521,6 +592,26 @@ ID2D1Bitmap1* Renderer::Icon(const ShelfItem& it) {
     return e.bmp.Get();
 }
 
+ID2D1Bitmap1* Renderer::ClipThumb(const ClipEntry& e) {
+    if (!e.image || e.thumb.empty() || e.tw <= 0 || e.th <= 0) return nullptr;
+    auto f = clipThumbs_.find(e.id);
+    if (f != clipThumbs_.end()) return f->second.Get();
+    D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.f, 96.f);
+    Ptr<ID2D1Bitmap1> b;
+    dc_->CreateBitmap(D2D1::SizeU((UINT32)e.tw, (UINT32)e.th), e.thumb.data(), (UINT32)e.tw * 4, &bp, &b);
+    return clipThumbs_.emplace(e.id, b).first->second.Get();
+}
+
+void Renderer::PruneClipThumbs(const std::vector<ClipEntry>& clips) {
+    if (clipThumbs_.size() <= clips.size()) return;
+    for (auto it = clipThumbs_.begin(); it != clipThumbs_.end();) {
+        const uint32_t id = it->first;
+        const bool live = std::any_of(clips.begin(), clips.end(), [id](const ClipEntry& c) { return c.id == id; });
+        it = live ? std::next(it) : clipThumbs_.erase(it);
+    }
+}
+
 void Renderer::DrawAppIcon(const NotifLine& n, float cx, float cy, float size, float alpha) {
     if (!n.iconKey || !n.icon || n.icon->size() != 32u * 32u || alpha <= 0.01f) return;
     auto f = appIcons_.find(n.iconKey);
@@ -566,19 +657,26 @@ void Renderer::DrawDock(float w, float h, float a, const DockScene& d) {
     // ---- header: a label per half, icon buttons on the right (Snip is shared)
     wchar_t shelfLabel[28];
     if (selCount) swprintf_s(shelfLabel, L"%zu selected", selCount);
+    else if (d.selectMode) wcscpy_s(shelfLabel, L"Select files");
     else if (n) swprintf_s(shelfLabel, L"Shelf \u00B7 %zu", n);
     else wcscpy_s(shelfLabel, L"Shelf");
     const float wb = w - 26.f * d.chipShift;  // make room for the notification chip
-    const float btnLeft = ZipBtn(wb).left - 6.f;
+    const float btnLeft = (n > 0 ? SelectBtn(wb) : ZipBtn(wb)).left - 6.f;
+    const bool pauseShown = clipVisible && PauseVisible(R);
+    iconButton(ClipIconBtn(), IconKind::Clipboard, true, d.hoverBtn == DockBtn::Clip, d.panel);  // top-left: the clipboard
     if (clipVisible)
-        Text(L"Clipboard", 9, fHdr_.Get(), D2D1::RectF(R.cx0, 10.f, std::max(R.cx0, std::min(R.cx1, btnLeft)), 32.f),
+        Text(L"Clipboard", 9, fHdr_.Get(), D2D1::RectF(kHdrX, 10.f, std::max(kHdrX, std::min(pauseShown ? kHdrX + 72.f : R.cx1, btnLeft)), 32.f),
              White(0.9f * a * Clamp01((R.cx1 - R.cx0) / 70.f)));
+    if (pauseShown) iconButton(PauseBtn(kHdrX), d.clipPaused ? IconKind::Play : IconKind::Pause, true, d.hoverBtn == DockBtn::Pause, d.clipPaused);
     if (shelfVisible)
-        Text(shelfLabel, (UINT32)wcslen(shelfLabel), fHdr_.Get(), D2D1::RectF(R.sx0, 10.f, std::max(R.sx0, std::min(R.sx1, btnLeft)), 32.f),
+        Text(shelfLabel, (UINT32)wcslen(shelfLabel), fHdr_.Get(), D2D1::RectF(kHdrX, 10.f, std::max(kHdrX, std::min(R.sx1, btnLeft)), 32.f),
              White(0.9f * a * Clamp01((R.sx1 - R.sx0) / 70.f)));
-    iconButton(ZipBtn(wb), IconKind::Zip, d.zippable && !d.zipBusy && d.view > 0.5f, d.hoverBtn == DockBtn::Zip, d.zipBusy);
-    iconButton(SnipBtn(wb), IconKind::Scissors, true, d.hoverBtn == DockBtn::Snip, d.snipArmed);
-    iconButton(ClearBtn(wb), IconKind::Clear, d.view < 0.5f ? nclips > 0 : n > 0, d.hoverBtn == DockBtn::Clear, false);
+    if (!d.panel) {  // shelf buttons; the panel only keeps Clear (for the clipboard)
+        if (n > 0) iconButton(SelectBtn(wb), IconKind::Select, d.view > 0.5f, d.hoverBtn == DockBtn::Select, d.selectMode);
+        iconButton(ZipBtn(wb), IconKind::Zip, d.zippable && !d.zipBusy && d.view > 0.5f, d.hoverBtn == DockBtn::Zip, d.zipBusy);
+        iconButton(SnipBtn(wb), IconKind::Scissors, true, d.hoverBtn == DockBtn::Snip, d.snipArmed);
+    }
+    iconButton(ClearBtn(wb), IconKind::Clear, d.view < 0.5f ? d.clips && std::any_of(d.clips->begin(), d.clips->end(), [](const ClipEntry& c) { return !c.pinned; }) : n > 0, d.hoverBtn == DockBtn::Clear, false);
 
     if (clipVisible && shelfVisible && R.split > 8.f && R.split < w - 8.f) {  // divider between the halves
         brush_->SetColor(White(0.10f * a));
@@ -588,21 +686,61 @@ void Renderer::DrawDock(float w, float h, float a, const DockScene& d) {
     // ---- clipboard half
     if (clipVisible) {
         const float cx0 = R.cx0, cx1 = R.cx1;
-        dc_->PushAxisAlignedClip(D2D1::RectF(0.f, 34.f, std::max(0.f, R.split - 4.f), h), D2D1_ANTIALIAS_MODE_ALIASED);
+        dc_->PushAxisAlignedClip(D2D1::RectF(0.f, 36.f, std::max(0.f, R.split - 4.f), kClipBottom + 1.f), D2D1_ANTIALIAS_MODE_ALIASED);
         if (nclips == 0) {
-            Text(L"Copied text appears here", 24, fSmall_.Get(), D2D1::RectF(cx0, 44.f, cx1, 120.f), White(0.5f * a));
-        } else for (size_t i = 0; i < nclips && i < FileShelf::kClipSlots; ++i) {
-            const D2D1_RECT_F r = ClipRowIn(cx0, cx1, (int)i);
+            Text(d.clipPaused ? L"Recording is paused" : L"Copied text and images appear here", d.clipPaused ? 19u : 34u, fSmall_.Get(),
+                 D2D1::RectF(cx0, 44.f, cx1, 120.f), White(0.5f * a));
+        } else for (size_t i = 0; i < nclips; ++i) {
+            const ClipEntry& e = (*d.clips)[i];
+            const D2D1_RECT_F r = ClipRowIn(cx0, cx1, *d.clips, i, d.clipScroll);
+            if (r.bottom < 36.f) continue;
+            if (r.top > kClipBottom) break;
             const bool flash = (int)i == d.flashClip;
-            pill(r, 7.f, flash ? 0.26f : ((int)i == d.hoverClip ? 0.12f : 0.055f));
-            std::wstring line = (*d.clips)[i];
-            if (line.size() > 140) line.resize(140);
-            for (auto& ch : line)
-                if (ch == L'\r' || ch == L'\n' || ch == L'\t') ch = L' ';
-            if (flash) line = L"Copied";
-            Text(line.c_str(), (UINT32)line.size(), fRow_.Get(), D2D1::RectF(r.left + 10.f, r.top, r.right - 10.f, r.bottom), White((flash ? 0.98f : 0.88f) * a));
+            const bool hov = (int)i == d.hoverClip;
+            pill(r, 7.f, flash ? 0.26f : (hov ? 0.12f : (e.pinned ? 0.085f : 0.055f)));
+            // the pin: always on a pinned row, on hover for the others
+            const D2D1_RECT_F pr = ClipPinIn(r);
+            const float pinA = e.pinned ? (hov && d.hoverClipPin ? 1.f : 0.7f) : (hov ? (d.hoverClipPin ? 0.95f : 0.38f) : 0.f);
+            const float textR = pinA > 0.f || e.pinned ? pr.left - 2.f : r.right - 10.f;
+            if (pinA > 0.f) DrawIcon(IconKind::Pin, (pr.left + pr.right) * 0.5f, (pr.top + pr.bottom) * 0.5f, 12.f, White(pinA * a), 1.f, 0.6f);
+            if (!e.image) {
+                std::wstring line = flash ? (d.flashPasted ? L"Pasted" : L"Copied") : e.text;
+                if (line.size() > 140) line.resize(140);
+                for (auto& ch : line)
+                    if (ch == L'\r' || ch == L'\n' || ch == L'\t') ch = L' ';
+                Text(line.c_str(), (UINT32)line.size(), fRow_.Get(), D2D1::RectF(r.left + 10.f, r.top, textR, r.bottom), White((flash ? 0.98f : 0.88f) * a));
+            } else {
+                const D2D1_RECT_F box = D2D1::RectF(r.left + 5.f, r.top + 4.f, r.left + 61.f, r.bottom - 4.f);
+                if (ID2D1Bitmap1* tb = ClipThumb(e)) {
+                    const float sc = std::min((box.right - box.left) / (float)e.tw, (box.bottom - box.top) / (float)e.th);
+                    const float dw = (float)e.tw * sc, dh = (float)e.th * sc;
+                    const float mx = (box.left + box.right) * 0.5f, my = (box.top + box.bottom) * 0.5f;
+                    const D2D1_RECT_F dst = D2D1::RectF(mx - dw * 0.5f, my - dh * 0.5f, mx + dw * 0.5f, my + dh * 0.5f);
+                    dc_->DrawBitmap(tb, &dst, a, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, nullptr, nullptr);
+                    brush_->SetColor(White(0.16f * a));
+                    dc_->DrawRectangle(dst, brush_.Get(), 1.f);
+                }
+                wchar_t l1[24], l2[64];
+                wcscpy_s(l1, flash ? (d.flashPasted ? L"Pasted" : L"Copied") : L"Image");
+                const double mb = (double)e.bytes / (1024.0 * 1024.0);
+                if (mb >= 1.0) swprintf_s(l2, L"%d\u00D7%d \u00B7 %.1f MB", e.w, e.h, mb);
+                else swprintf_s(l2, L"%d\u00D7%d \u00B7 %.0f KB", e.w, e.h, (double)e.bytes / 1024.0);
+                Text(l1, (UINT32)wcslen(l1), fRow_.Get(), D2D1::RectF(r.left + 70.f, r.top + 3.f, textR, r.top + 21.f), White((flash ? 0.98f : 0.88f) * a));
+                Text(l2, (UINT32)wcslen(l2), fSmall_.Get(), D2D1::RectF(r.left + 70.f, r.top + 20.f, textR, r.top + 37.f), White(0.45f * a));
+            }
+        }
+        {  // fading previews: rows melt into the pill where the list continues
+            const float maxS = d.clips ? std::max(0.f, ClipContentH(*d.clips) - (kClipBottom - kClipTop)) : 0.f;
+            if (maxS > 0.5f) {
+                const float x1 = std::max(cx0, R.split - 4.f);
+                EdgeFadeV(0.f, x1, kClipBottom - 20.f, kClipBottom + 1.f, true, Clamp01((maxS - d.clipScroll) / 16.f));
+                EdgeFadeV(0.f, x1, 36.f, 56.f, false, Clamp01(d.clipScroll / 16.f));
+            }
         }
         dc_->PopAxisAlignedClip();
+        if (shelfVisible && R.split > 30.f)  // the clipboard cards melt away towards the split instead of being cut
+            EdgeFade(std::max(cx0, R.split - 4.f - 26.f), R.split - 4.f, 36.f, 124.f, true, a);
+        if (d.clips) PruneClipThumbs(*d.clips);
     }
 
     // ---- shelf half
@@ -684,7 +822,20 @@ void Renderer::DrawDock(float w, float h, float a, const DockScene& d) {
                 Text(sub.c_str(), (UINT32)sub.size(), fSmall_.Get(), D2D1::RectF(t.left + 3.f, t.top + 62.f, t.right - 3.f, t.top + 80.f),
                      White(0.45f * a * dim));
 
-                if (hover) {
+                if (d.selectMode) {  // checkbox in the corner where the remove button is
+                    const D2D1_RECT_F c = TileCloseIn(sx0 - frac, slot);
+                    const D2D1_POINT_2F cp = D2D1::Point2F((c.left + c.right) * 0.5f, (c.top + c.bottom) * 0.5f);
+                    if (isSel) {
+                        brush_->SetColor(White(0.92f * a * dim));
+                        dc_->FillEllipse(D2D1::Ellipse(cp, 7.5f, 7.5f), brush_.Get());
+                        brush_->SetColor(D2D1::ColorF(0.04f, 0.04f, 0.045f, a * dim));
+                        dc_->DrawLine(D2D1::Point2F(cp.x - 3.2f, cp.y + 0.2f), D2D1::Point2F(cp.x - 0.8f, cp.y + 2.6f), brush_.Get(), 1.6f);
+                        dc_->DrawLine(D2D1::Point2F(cp.x - 0.8f, cp.y + 2.6f), D2D1::Point2F(cp.x + 3.4f, cp.y - 2.4f), brush_.Get(), 1.6f);
+                    } else {
+                        brush_->SetColor(White(0.55f * a * dim));
+                        dc_->DrawEllipse(D2D1::Ellipse(cp, 7.f, 7.f), brush_.Get(), 1.3f);
+                    }
+                } else if (hover) {
                     const D2D1_RECT_F c = TileCloseIn(sx0 - frac, slot);
                     const float ccx = (c.left + c.right) * 0.5f, ccy = (c.top + c.bottom) * 0.5f;
                     brush_->SetColor(White((d.hoverClose ? 0.34f : 0.18f) * a));
@@ -694,6 +845,16 @@ void Renderer::DrawDock(float w, float h, float a, const DockScene& d) {
                     dc_->DrawLine(D2D1::Point2F(ccx - 3.f, ccy + 3.f), D2D1::Point2F(ccx + 3.f, ccy - 3.f), brush_.Get(), 1.3f);
                 }
                 dc_->SetTransform(savedTf);
+            }
+            {  // fading previews: tiles melt into the pill at the edges they scroll under
+                const float contentW0 = (float)n * 79.f - 7.f, viewW0 = sx1 - sx0;
+                const float maxS = contentW0 - viewW0;
+                if (maxS > 0.5f) {
+                    EdgeFade(sx1 - 24.f, sx1 + 6.f, 36.f, 124.f, true, Clamp01((maxS - d.scrollPx) / 20.f));
+                    EdgeFade(sx0 - 6.f, sx0 + 22.f, 36.f, 124.f, false, Clamp01(d.scrollPx / 20.f));
+                }
+                if (clipVisible && R.split > 30.f)  // the shelf's edge facing the clipboard while the split opens or closes
+                    EdgeFade(R.split + 4.f, R.split + 4.f + 26.f, 36.f, 124.f, false, 1.f);
             }
             dc_->PopAxisAlignedClip();
             if (d.marquee) {  // rubber-band selection rectangle
@@ -756,14 +917,16 @@ void Renderer::DrawDock(float w, float h, float a, const DockScene& d) {
             if (d.zipBusy) msg = L"Creating zip\u2026";
             else if (d.snipArmed) msg = L"Waiting for your screenshot\u2026";
             wchar_t hint[96];
-            if (!d.zipBusy && !d.snipArmed && selCount) {
+            if (!d.zipBusy && !d.snipArmed && d.selectMode && !selCount && n) {
+                msg = L"Click files to select them";
+            } else if (!d.zipBusy && !d.snipArmed && selCount) {
                 if (sx1 - sx0 > 300.f) swprintf_s(hint, L"%zu selected \u00B7 drag them out together \u00B7 Zip packs only these", selCount);
                 else swprintf_s(hint, L"%zu selected", selCount);
                 msg = hint;
             } else if (!d.zipBusy && !d.snipArmed && n) {
                 if (sx1 - sx0 > 300.f) msg = L"Hold and drag to select \u00B7 drag a tile out to share \u00B7 Zip packs all";
             }
-            const bool isHowTo = msg && !d.zipBusy && !d.snipArmed && !selCount;
+            const bool isHowTo = msg && !d.zipBusy && !d.snipArmed && !selCount && !d.selectMode;
             if (msg) Text(msg, (UINT32)wcslen(msg), fSmall_.Get(), bar, White(0.42f * a * (isHowTo ? d.hintA : 1.f)));
         }
         if (d.items) PruneIcons(*d.items);

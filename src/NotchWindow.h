@@ -64,6 +64,7 @@ private:
         int tile = -1;      // absolute item index
         bool close = false;
         int clip = -1;
+        bool clipPin = false;  // the pin button of that clipboard row
         bool area = false;  // empty space inside the tile area (starts a marquee selection)
     };
 
@@ -87,7 +88,12 @@ private:
     int TilesVisible() const;    // shelf tiles that fit at the target view
     float ShelfMaxPx(int view) const;  // furthest the shelf can scroll at that view, DIPs
     bool StepScroll(float dt);
-    bool ScrollBusy() const { return scrollSnapPending_ || std::fabs(shelfPosT_ - shelfPos_) > 0.3f; }
+    bool ScrollBusy() const { return scrollSnapPending_ || std::fabs(shelfPosT_ - shelfPos_) > 0.3f || std::fabs(clipPosT_ - clipPos_) > 0.3f; }
+    float ClipMaxPx() const;   // furthest the clipboard list can scroll, DIPs
+    void ClampClip();
+    void PasteClip(size_t i);
+    void ApplyHotkey();
+    void OnClipHotkey();
     bool BannerWanted() const;
     bool BannerClickable() const;   // the widened pill can be clicked to open the source app
     bool ChipWanted() const;
@@ -131,7 +137,17 @@ private:
     std::vector<uint32_t> SelectedIds() const;  // in item order
     void PruneSelection();
     void UpdateMarquee(int x, int y);
+    struct MenuEntry {
+        UINT id = 0;
+        std::wstring text;
+        bool checked = false;
+        bool enabled = true;
+        bool sep = false;
+    };
+    UINT RunMenu(const std::vector<MenuEntry>& entries);  // black owner-drawn popup at the cursor; 0 = dismissed
     void ShowContextMenu();
+    void ShowClipMenu(int clipIdx);
+    void ShowTileMenu(int tileIdx);
 
     // notification visuals (the real source arrives in Phase 4; the right-click menu can test them)
     void NotifyArrived();
@@ -147,6 +163,24 @@ private:
     void ActivateNotif(size_t index);   // opens the source app, marks that one read
     int NotifRowAt(int x, int y) const; // index into notifs_ of the row under the cursor, or -1
     float BannerAlpha() const;
+    // ---- pill states (Phase 2.3)
+    void UpdateClock(bool animate);
+    bool ClockBusy() const;
+    void AddTray();
+    void RemoveTray();
+    void OnTray(WPARAM w, LPARAM l);
+    void SetUserHidden(bool hide);
+    void SetDnd(unsigned long long ms);  // 0 = until turned off
+    void ClearDnd();
+    std::wstring clockText_, clockPrev_;
+    float clockT0_ = -10.f;
+    UINT taskbarMsg_ = 0;
+    HICON trayIconH_ = nullptr;
+    bool trayAdded_ = false;
+    bool userHidden_ = false;           // "Hide for now": the notch stays away until shown from the tray icon
+    unsigned long long dndEndFt_ = 0;   // FILETIME when a timed Do Not Disturb ends (0 = none)
+    void OpenClipPanel();    // the clipboard: a panel over the shelf slide, opened from the top-left icon
+    void CloseClipPanel();
     void OpenNotifList();
     void CloseNotifList();   // marks everything read
     bool BellHit(int x, int y) const;
@@ -201,6 +235,8 @@ private:
     std::unordered_map<std::wstring, AppIconRef> appIcons_;  // by target
     uint32_t nextIconKey_ = 1;
     std::vector<NotifLine> notifs_;   // oldest first
+    bool clipOpen_ = false;
+    float clipOpenAnim_ = 0.f;
     bool notifOpen_ = false;
     float notifOpenAnim_ = 0.f;
     float notifScroll_ = 0.f;         // rows
@@ -234,9 +270,14 @@ private:
     int wheelAccum_ = 0;
 
     // File Dock UI state
-    int view_ = 0;             // target view on the clipboard slide: 0 clipboard, 1 split, 2 shelf
+    int view_ = 2;             // target view on the clipboard slide: 0 clipboard, 1 split, 2 shelf
     bool shelfPriority_ = false;  // files were just staged: the notch opens on the shelf until the user swipes out
     int dragFromSlide_ = -1;   // slide to return to when a drag leaves without dropping
+    float expandT0_ = -10.f;  // when the notch last started to open
+    float clipPos_ = 0.f, clipPosT_ = 0.f;  // clipboard list scroll (DIPs), smooth
+    bool flashPasted_ = false;
+    bool hoverClipPin_ = false;
+    bool hotkeyOn_ = false;
     float shelfPos_ = 0.f;     // shelf scroll offset, DIPs (smooth, not tile by tile)
     float shelfPosT_ = 0.f;
     // touchpad gesture state: one swipe = one step (the rest of it and its inertia tail are swallowed)
@@ -271,6 +312,7 @@ private:
     POINT pressPt_{};
     // selection (item ids) and the click-and-hold rubber-band marquee
     std::unordered_set<uint32_t> sel_;
+    bool selectMode_ = false;  // Select button: clicking tiles toggles them
     std::unordered_set<uint32_t> mqBase_;  // selection kept when Ctrl was held at the start
     bool marquee_ = false;
     float mqX0_ = 0, mqY0_ = 0, mqX1_ = 0, mqY1_ = 0;  // pill-local DIPs

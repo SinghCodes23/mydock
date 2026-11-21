@@ -23,6 +23,10 @@ enum class IconKind {
     Clear,
     TrayBox,
     ArrowDown,
+    Select,
+    Pin,
+    Pause,
+    Play,
     Count
 };
 

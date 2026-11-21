@@ -29,12 +29,17 @@ struct Config {
     bool showTimerOnMinimizedDock = false;
     std::wstring launcherHotkey = L"Alt+Space";
     std::wstring micMuteHotkey = L"Ctrl+Alt+M";
+    std::wstring clipboardHotkey = L"Ctrl+Alt+V";  // opens the clipboard slide
+    std::vector<std::wstring> clipExcludeExes;      // lowercase file names: copies from these apps are never recorded
 
     // Appearance / placement
     int monitorIndex = 0;  // 0 = primary
     int offsetX = 0;       // DIPs, + = right of monitor center
     std::wstring theme = L"matte";  // "matte" | "albumTint"
     bool uiSounds = false;
+    bool idleClock = true;   // the idle pill shows HH:MM (digits roll) instead of the name
+    bool clock24h = true;
+    bool trayIcon = true;    // always-present tray icon: Hide for now, Do Not Disturb, Quit
 
     Config();  // fills defaults (browser list, slide order)
 

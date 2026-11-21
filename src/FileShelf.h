@@ -12,6 +12,7 @@ namespace mydock {
 // Messages posted by worker threads to the notch window (handled by FileShelf::HandleMessage).
 inline constexpr UINT WM_SHELF_ZIPDONE = WM_APP + 11;   // wParam = ok, lParam = new std::wstring (zip path)
 inline constexpr UINT WM_SHELF_SNIPFILE = WM_APP + 12;  // lParam = new std::wstring (screenshot path)
+inline constexpr UINT WM_SHELF_CLIPIMG = WM_APP + 13;   // lParam = new ClipImageResult (a copied image, encoded off-thread)
 // Timer ids owned by the shelf (the window forwards WM_TIMER with these ids).
 inline constexpr UINT_PTR IDT_SHELF_SNIP = 101;
 inline constexpr UINT_PTR IDT_SHELF_CLEANUP = 102;
@@ -30,13 +31,40 @@ struct ShelfItem {
     std::wstring Name() const;  // file name only
 };
 
+// One clipboard history entry: text, or an image kept as a full-size PNG on disk (only a small thumbnail lives in RAM).
+struct ClipEntry {
+    uint32_t id = 0;
+    bool image = false;
+    bool pinned = false;
+    std::wstring text;           // text entries
+    std::wstring png;            // image entries: full pixel size PNG in %TEMP%\mydock
+    int w = 0, h = 0;            // image size in pixels
+    uint64_t bytes = 0;          // PNG size on disk
+    uint64_t hash = 0;           // quick content hash (skips copying the same image twice)
+    std::wstring src;            // lower-case exe name of the app that copied it ("" = unknown)
+    int tw = 0, th = 0;          // thumbnail size
+    std::vector<uint32_t> thumb; // tw*th premultiplied BGRA
+};
+
+struct ClipImageResult {  // worker -> window
+    bool ok = false;
+    std::wstring png;
+    int w = 0, h = 0;
+    uint64_t bytes = 0, hash = 0;
+    int tw = 0, th = 0;
+    std::vector<uint32_t> thumb;
+    std::wstring src;
+};
+
 // The File Dock model: staged *paths* (never contents), their cached icons, zip creation,
 // drag-out, screen-snip staging and the 5-slot clipboard ring. No UI in here.
 class FileShelf {
 public:
     static constexpr size_t kMaxItems = 256;
-    static constexpr size_t kClipSlots = 5;
-    static constexpr size_t kClipMaxChars = 512;  // 1 KB of UTF-16
+    static constexpr size_t kClipSlots = 20;
+    static constexpr size_t kClipMaxPinned = 10;
+    static constexpr size_t kClipMaxChars = 20000;           // longer text is not recorded (never cut in half)
+    static constexpr uint64_t kClipImageBudget = 100ull << 20;  // PNG bytes kept on disk (pinned ones excepted)
 
     struct SnipWatch;  // worker-thread state, defined in the .cpp
 
@@ -77,10 +105,20 @@ public:
     bool SnipArmed() const { return snipArmed_; }
     void StartSnip();
 
-    // ---- clipboard ring (newest first)
-    const std::vector<std::wstring>& Clips() const { return clips_; }
-    void ClearClips() { clips_.clear(); }
-    bool CopyClip(size_t i);
+    // ---- clipboard history (pinned first, then newest first)
+    const std::vector<ClipEntry>& Clips() const { return clips_; }
+    void ClearClips();                 // everything except pinned entries
+    bool CopyClip(size_t i);           // puts the entry back on the clipboard (text, or image as DIB + PNG)
+    bool TogglePin(size_t i);          // false when the pin limit is reached
+    void RemoveClip(size_t i) { RemoveClipAt(i); }
+    void RemoveClipsFrom(const std::wstring& lowerExe);   // forget everything one app copied
+    int IndexOfClipId(uint32_t id) const;
+    bool ClipToShelf(size_t i);        // an image entry becomes a file on the shelf
+    bool SetClipboardText(const std::wstring& text);      // e.g. "Copy path"; not recorded in the history
+    void AddExclude(const std::wstring& lowerExe) { if (!lowerExe.empty()) exclude_.push_back(lowerExe); }
+    bool Paused() const { return paused_; }
+    void SetPaused(bool p) { paused_ = p; }
+    void SetExcludeExes(std::vector<std::wstring> lowerNames) { exclude_ = std::move(lowerNames); }
 
     // WM_SHELF_*, WM_CLIPBOARDUPDATE and shelf timers. Returns true when handled.
     bool HandleMessage(UINT m, WPARAM w, LPARAM l);
@@ -88,6 +126,14 @@ public:
 private:
     void LoadIcon(ShelfItem& it);
     void OnClipboardUpdate();
+    std::wstring SourceExe() const;  // exe name of the clipboard owner, lower case
+    bool SourceExcluded() const;
+    void AddClipText(std::wstring&& text, std::wstring&& src);
+    void StartClipImage(std::vector<BYTE>&& dib, std::wstring&& src);
+    void OnClipImage(std::unique_ptr<ClipImageResult> r);
+    void TrimClips();
+    void RemoveClipAt(size_t i);
+    size_t PinnedPrefix() const;
     void OnZipDone(bool ok, const std::wstring& path);
     void DisarmSnip();
     bool SaveClipboardImageToTemp(std::wstring& outPath);
@@ -107,7 +153,12 @@ private:
     std::wstring pendingSnipPng_;
     std::shared_ptr<SnipWatch> watch_;
 
-    std::vector<std::wstring> clips_;
+    std::vector<ClipEntry> clips_;
+    uint32_t nextClipId_ = 1;
+    uint32_t clipSeq_ = 0;
+    int imgJobs_ = 0;
+    bool paused_ = false;
+    std::vector<std::wstring> exclude_;
     DWORD selfClipSeq_ = 0;  // clipboard sequence number of our own CopyClip() write
 
     std::vector<std::wstring> pendingDelete_;

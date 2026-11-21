@@ -9,6 +9,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cwctype>
 #include <filesystem>
 #include <unordered_set>
@@ -225,6 +226,123 @@ unsigned __stdcall SnipThread(void* p) {
     FindCloseChangeNotification(h);
     return 0;
 }
+
+// -------------------------------------------------------------------- images
+// Clipboard DIB (24 / 32 bit) -> top-down opaque BGRA. Screenshots are opaque; DIB alpha is unreliable.
+bool DibToBgra(const BYTE* base, SIZE_T total, LONGLONG maxPx, std::vector<BYTE>& px, int& w, int& h) {
+    if (!base || total < sizeof(BITMAPINFOHEADER)) return false;
+    const auto* bi = reinterpret_cast<const BITMAPINFOHEADER*>(base);
+    const bool fmtOk = bi->biSize >= 40 && bi->biPlanes == 1 && (bi->biBitCount == 32 || bi->biBitCount == 24) &&
+                       (bi->biCompression == BI_RGB || (bi->biCompression == BI_BITFIELDS && bi->biBitCount == 32));
+    const LONG ah = bi->biHeight < 0 ? -bi->biHeight : bi->biHeight;
+    if (!fmtOk || bi->biWidth <= 0 || ah <= 0 || (LONGLONG)bi->biWidth * ah > maxPx) return false;
+    w = bi->biWidth;
+    h = ah;
+    const size_t off = bi->biSize + (bi->biCompression == BI_BITFIELDS && bi->biSize == 40 ? 12 : 0);
+    const size_t stride = (((size_t)w * bi->biBitCount + 31) / 32) * 4;
+    if (total < off + stride * (size_t)h) return false;
+    px.resize((size_t)w * h * 4);
+    const bool bottomUp = bi->biHeight > 0;
+    for (int y = 0; y < h; ++y) {
+        const BYTE* s = base + off + stride * (size_t)(bottomUp ? h - 1 - y : y);
+        BYTE* d = px.data() + (size_t)y * w * 4;
+        for (int x = 0; x < w; ++x) {
+            d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = 255;
+            s += bi->biBitCount == 32 ? 4 : 3;
+            d += 4;
+        }
+    }
+    return true;
+}
+
+bool WritePng(const std::wstring& path, const std::vector<BYTE>& px, int w, int h) {
+    ComPtr<IWICImagingFactory> f;
+    ComPtr<IWICStream> st;
+    ComPtr<IWICBitmapEncoder> enc;
+    ComPtr<IWICBitmapFrameEncode> fr;
+    ComPtr<IPropertyBag2> pb;
+    WICPixelFormatGUID pf = GUID_WICPixelFormat32bppBGRA;
+    const bool ok = SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f))) &&
+                    SUCCEEDED(f->CreateStream(&st)) && SUCCEEDED(st->InitializeFromFilename(path.c_str(), GENERIC_WRITE)) &&
+                    SUCCEEDED(f->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) &&
+                    SUCCEEDED(enc->Initialize(st.Get(), WICBitmapEncoderNoCache)) &&
+                    SUCCEEDED(enc->CreateNewFrame(&fr, &pb)) && SUCCEEDED(fr->Initialize(pb.Get())) &&
+                    SUCCEEDED(fr->SetSize((UINT)w, (UINT)h)) && SUCCEEDED(fr->SetPixelFormat(&pf)) &&
+                    SUCCEEDED(fr->WritePixels((UINT)h, (UINT)w * 4, (UINT)px.size(), const_cast<BYTE*>(px.data()))) &&
+                    SUCCEEDED(fr->Commit()) && SUCCEEDED(enc->Commit());
+    return ok;  // COM objects are released on return: the file is flushed and closed
+}
+
+// Area-average downscale into a small premultiplied BGRA thumbnail (at most 96x56).
+void MakeThumb(const std::vector<BYTE>& px, int w, int h, int& tw, int& th, std::vector<uint32_t>& out) {
+    const float sc = std::min(1.f, std::min(96.f / (float)w, 56.f / (float)h));
+    tw = std::max(1, (int)std::lround((float)w * sc));
+    th = std::max(1, (int)std::lround((float)h * sc));
+    out.assign((size_t)tw * th, 0);
+    for (int y = 0; y < th; ++y) {
+        const int y0 = (int)((long long)y * h / th), y1 = std::max(y0 + 1, (int)((long long)(y + 1) * h / th));
+        for (int x = 0; x < tw; ++x) {
+            const int x0 = (int)((long long)x * w / tw), x1 = std::max(x0 + 1, (int)((long long)(x + 1) * w / tw));
+            unsigned long long b = 0, g = 0, r = 0, n = 0;
+            for (int yy = y0; yy < y1; ++yy) {
+                const BYTE* s = px.data() + ((size_t)yy * w + x0) * 4;
+                for (int xx = x0; xx < x1; ++xx, s += 4) { b += s[0]; g += s[1]; r += s[2]; ++n; }
+            }
+            if (!n) n = 1;
+            out[(size_t)y * tw + x] = 0xFF000000u | ((uint32_t)(r / n) << 16) | ((uint32_t)(g / n) << 8) | (uint32_t)(b / n);
+        }
+    }
+}
+
+uint64_t HashPixels(const std::vector<BYTE>& px, int w, int h) {
+    uint64_t hsh = 1469598103934665603ull ^ ((uint64_t)w << 32) ^ (uint64_t)h;
+    const uint32_t* p = reinterpret_cast<const uint32_t*>(px.data());
+    const size_t n = px.size() / 4;
+    for (size_t i = 0; i < n; i += 13) { hsh ^= p[i]; hsh *= 1099511628211ull; }
+    return hsh;
+}
+
+struct ClipImgJob {
+    std::vector<BYTE> dib;
+    std::wstring path;
+    HWND hwnd = nullptr;
+    std::wstring src;
+};
+
+unsigned __stdcall ClipImgThread(void* p) {
+    std::unique_ptr<ClipImgJob> job(static_cast<ClipImgJob*>(p));
+    const bool comOk = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+    auto* res = new ClipImageResult();
+    res->src = job->src;
+    {
+        std::vector<BYTE> px;
+        int w = 0, h = 0;
+        if (DibToBgra(job->dib.data(), job->dib.size(), 36000000LL, px, w, h)) {
+            job->dib.clear();
+            job->dib.shrink_to_fit();
+            res->hash = HashPixels(px, w, h);
+            MakeThumb(px, w, h, res->tw, res->th, res->thumb);
+            if (WritePng(job->path, px, w, h)) {
+                res->ok = true;
+                res->png = job->path;
+                res->w = w;
+                res->h = h;
+                WIN32_FILE_ATTRIBUTE_DATA fa{};
+                if (GetFileAttributesExW(job->path.c_str(), GetFileExInfoStandard, &fa))
+                    res->bytes = ((uint64_t)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+            } else {
+                DeleteFileW(job->path.c_str());
+            }
+        }
+    }
+    if (comOk) CoUninitialize();
+    if (!PostMessageW(job->hwnd, WM_SHELF_CLIPIMG, 0, (LPARAM)res)) {
+        if (res->ok) DeleteFileW(res->png.c_str());
+        delete res;
+    }
+    return 0;
+}
+
 }  // namespace
 
 // ==================================================================== ShelfItem
@@ -248,6 +366,9 @@ void FileShelf::Shutdown() {
     for (auto& it : items_)
         if (it.temp) DeleteFileW(it.path.c_str());
     for (auto& p : pendingDelete_) DeleteFileW(p.c_str());
+    for (auto& c : clips_)
+        if (c.image) DeleteFileW(c.png.c_str());
+    clips_.clear();
     items_.clear();
     pendingDelete_.clear();
     notify_ = nullptr;
@@ -264,6 +385,7 @@ void FileShelf::PurgeStaleTemp() {
     if (h == INVALID_HANDLE_VALUE) return;
     do {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (_wcsnicmp(fd.cFileName, L"Clip_", 5) == 0) { DeleteFileW((dir + fd.cFileName).c_str()); continue; }  // clipboard images never outlive a session
         ULARGE_INTEGER t{{fd.ftLastWriteTime.dwLowDateTime, fd.ftLastWriteTime.dwHighDateTime}};
         if (now.QuadPart > t.QuadPart && now.QuadPart - t.QuadPart > day) DeleteFileW((dir + fd.cFileName).c_str());
     } while (FindNextFileW(h, &fd));
@@ -508,82 +630,284 @@ bool FileShelf::SaveClipboardImageToTemp(std::wstring& outPath) {
         HGLOBAL g = GetClipboardData(CF_DIB);
         const BYTE* base = g ? static_cast<const BYTE*>(GlobalLock(g)) : nullptr;
         if (base) {
-            const SIZE_T total = GlobalSize(g);
-            const auto* bi = reinterpret_cast<const BITMAPINFOHEADER*>(base);
-            const bool fmtOk = total >= sizeof(BITMAPINFOHEADER) && bi->biSize >= 40 && bi->biPlanes == 1 &&
-                               (bi->biBitCount == 32 || bi->biBitCount == 24) &&
-                               (bi->biCompression == BI_RGB || (bi->biCompression == BI_BITFIELDS && bi->biBitCount == 32));
-            const LONG ah = bi->biHeight < 0 ? -bi->biHeight : bi->biHeight;
-            if (fmtOk && bi->biWidth > 0 && ah > 0 && (LONGLONG)bi->biWidth * ah <= 100000000LL) {
-                w = bi->biWidth;
-                h = ah;
-                const size_t off = bi->biSize + (bi->biCompression == BI_BITFIELDS && bi->biSize == 40 ? 12 : 0);
-                const size_t stride = (((size_t)w * bi->biBitCount + 31) / 32) * 4;
-                if (total >= off + stride * (size_t)h) {
-                    px.resize((size_t)w * h * 4);
-                    const bool bottomUp = bi->biHeight > 0;
-                    for (int y = 0; y < h; ++y) {
-                        const BYTE* s = base + off + stride * (size_t)(bottomUp ? h - 1 - y : y);
-                        BYTE* d = px.data() + (size_t)y * w * 4;
-                        for (int x = 0; x < w; ++x) {
-                            if (bi->biBitCount == 32) { d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; s += 4; }
-                            else { d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; s += 3; }
-                            d[3] = 255;  // screenshots are opaque; DIB alpha is unreliable
-                            d += 4;
-                        }
-                    }
-                }
-            }
+            DibToBgra(base, GlobalSize(g), 100000000LL, px, w, h);
             GlobalUnlock(g);
         }
         CloseClipboard();
     }
     if (px.empty()) return false;
-
     const std::wstring path = UniquePath(TempDir(), L"Snip_" + Timestamp(), L".png");
-    bool ok = false;
-    {
-        ComPtr<IWICImagingFactory> f;
-        ComPtr<IWICStream> st;
-        ComPtr<IWICBitmapEncoder> enc;
-        ComPtr<IWICBitmapFrameEncode> fr;
-        ComPtr<IPropertyBag2> pb;
-        WICPixelFormatGUID pf = GUID_WICPixelFormat32bppBGRA;
-        ok = SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f))) &&
-             SUCCEEDED(f->CreateStream(&st)) && SUCCEEDED(st->InitializeFromFilename(path.c_str(), GENERIC_WRITE)) &&
-             SUCCEEDED(f->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) &&
-             SUCCEEDED(enc->Initialize(st.Get(), WICBitmapEncoderNoCache)) &&
-             SUCCEEDED(enc->CreateNewFrame(&fr, &pb)) && SUCCEEDED(fr->Initialize(pb.Get())) &&
-             SUCCEEDED(fr->SetSize((UINT)w, (UINT)h)) && SUCCEEDED(fr->SetPixelFormat(&pf)) &&
-             SUCCEEDED(fr->WritePixels((UINT)h, (UINT)w * 4, (UINT)px.size(), px.data())) &&
-             SUCCEEDED(fr->Commit()) && SUCCEEDED(enc->Commit());
-    }  // COM objects released here: the file is flushed and closed
-    if (!ok) { DeleteFileW(path.c_str()); return false; }
+    if (!WritePng(path, px, w, h)) { DeleteFileW(path.c_str()); return false; }
     outPath = path;
     return true;
 }
 
-// ---------------------------------------------------------------- clipboard ring
-bool FileShelf::CopyClip(size_t i) {
-    if (i >= clips_.size() || !notify_) return false;
+// ---------------------------------------------------------------- clipboard history
+size_t FileShelf::PinnedPrefix() const {
+    size_t n = 0;
+    while (n < clips_.size() && clips_[n].pinned) ++n;
+    return n;
+}
+
+void FileShelf::RemoveClipAt(size_t i) {
+    if (i >= clips_.size()) return;
+    if (clips_[i].image) DeleteFileW(clips_[i].png.c_str());
+    clips_.erase(clips_.begin() + (std::ptrdiff_t)i);
+}
+
+void FileShelf::TrimClips() {
+    auto removeLastUnpinned = [&](bool imagesOnly) {
+        for (size_t i = clips_.size(); i-- > 0;) {
+            if (clips_[i].pinned || (imagesOnly && !clips_[i].image)) continue;
+            RemoveClipAt(i);
+            return true;
+        }
+        return false;
+    };
+    while (clips_.size() > kClipSlots && removeLastUnpinned(false)) {}
+    for (;;) {  // the image budget: the oldest unpinned pictures go first
+        uint64_t total = 0;
+        for (auto& c : clips_)
+            if (c.image && !c.pinned) total += c.bytes;
+        if (total <= kClipImageBudget || !removeLastUnpinned(true)) break;
+    }
+}
+
+void FileShelf::ClearClips() {
+    for (size_t i = clips_.size(); i-- > 0;)
+        if (!clips_[i].pinned) RemoveClipAt(i);
+}
+
+bool FileShelf::TogglePin(size_t i) {
+    if (i >= clips_.size()) return false;
+    ClipEntry e = std::move(clips_[i]);
+    clips_.erase(clips_.begin() + (std::ptrdiff_t)i);
+    if (!e.pinned && PinnedPrefix() >= kClipMaxPinned) {
+        clips_.insert(clips_.begin() + (std::ptrdiff_t)std::min(i, clips_.size()), std::move(e));  // limit reached: put it back
+        return false;
+    }
+    e.pinned = !e.pinned;
+    const size_t pos = e.pinned ? 0 : PinnedPrefix();  // newest pin on top; an unpinned entry goes to the top of the rest
+    clips_.insert(clips_.begin() + (std::ptrdiff_t)pos, std::move(e));
+    return true;
+}
+
+std::wstring FileShelf::SourceExe() const {
+    HWND owner = GetClipboardOwner();
+    DWORD pid = 0;
+    if (!owner || !GetWindowThreadProcessId(owner, &pid) || !pid) return {};
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!p) return {};
+    wchar_t buf[MAX_PATH]{};
+    DWORD n = MAX_PATH;
+    const BOOL ok = QueryFullProcessImageNameW(p, 0, buf, &n);
+    CloseHandle(p);
+    return ok ? ToLower(PathFindFileNameW(buf)) : std::wstring();
+}
+
+bool FileShelf::SourceExcluded() const {
+    if (exclude_.empty()) return false;
+    const std::wstring name = SourceExe();
+    return !name.empty() && std::find(exclude_.begin(), exclude_.end(), name) != exclude_.end();
+}
+
+void FileShelf::RemoveClipsFrom(const std::wstring& lowerExe) {
+    if (lowerExe.empty()) return;
+    for (size_t i = clips_.size(); i-- > 0;)
+        if (clips_[i].src == lowerExe) RemoveClipAt(i);
+}
+
+int FileShelf::IndexOfClipId(uint32_t id) const {
+    for (size_t i = 0; i < clips_.size(); ++i)
+        if (clips_[i].id == id) return (int)i;
+    return -1;
+}
+
+bool FileShelf::ClipToShelf(size_t i) {
+    if (i >= clips_.size() || !clips_[i].image) return false;
+    const std::wstring dst = UniquePath(TempDir(), L"Image_" + Timestamp(), L".png");
+    if (!CopyFileW(clips_[i].png.c_str(), dst.c_str(), TRUE)) return false;
+    Add({dst}, true);
+    Changed(true);
+    return true;
+}
+
+bool FileShelf::SetClipboardText(const std::wstring& text) {
+    if (!notify_) return false;
     bool open = false;
     for (int t = 0; t < 5 && !(open = OpenClipboard(notify_)); ++t) Sleep(4);
     if (!open) return false;
-    const std::wstring& s = clips_[i];
-    const size_t bytes = (s.size() + 1) * sizeof(wchar_t);
+    EmptyClipboard();
     bool ok = false;
+    const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
     if (HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
         if (void* p = GlobalLock(g)) {
-            memcpy(p, s.c_str(), bytes);
+            memcpy(p, text.c_str(), bytes);
             GlobalUnlock(g);
-            EmptyClipboard();
             ok = SetClipboardData(CF_UNICODETEXT, g) != nullptr;
         }
         if (!ok) GlobalFree(g);
     }
     CloseClipboard();
+    if (ok) selfClipSeq_ = GetClipboardSequenceNumber();
+    return ok;
+}
+
+namespace {
+bool OpenClipboardRetry(HWND h) {
+    for (int t = 0; t < 5; ++t)
+        if (OpenClipboard(h)) return true;
+        else Sleep(4);
+    return false;
+}
+
+bool SetGlobalFormat(UINT fmt, const void* data, size_t bytes) {
+    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!g) return false;
+    bool ok = false;
+    if (void* p = GlobalLock(g)) {
+        memcpy(p, data, bytes);
+        GlobalUnlock(g);
+        ok = SetClipboardData(fmt, g) != nullptr;
+    }
+    if (!ok) GlobalFree(g);
+    return ok;
+}
+
+bool LoadPngBgra(const std::wstring& path, std::vector<BYTE>& px, int& w, int& h) {
+    ComPtr<IWICImagingFactory> f;
+    ComPtr<IWICBitmapDecoder> dec;
+    ComPtr<IWICBitmapFrameDecode> fr;
+    ComPtr<IWICFormatConverter> cv;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f))) ||
+        FAILED(f->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec)) ||
+        FAILED(dec->GetFrame(0, &fr)) || FAILED(f->CreateFormatConverter(&cv)) ||
+        FAILED(cv->Initialize(fr.Get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)))
+        return false;
+    UINT uw = 0, uh = 0;
+    cv->GetSize(&uw, &uh);
+    if (!uw || !uh) return false;
+    w = (int)uw;
+    h = (int)uh;
+    px.resize((size_t)uw * uh * 4);
+    return SUCCEEDED(cv->CopyPixels(nullptr, uw * 4, (UINT)px.size(), px.data()));
+}
+}  // namespace
+
+bool FileShelf::CopyClip(size_t i) {
+    if (i >= clips_.size() || !notify_) return false;
+    const ClipEntry& e = clips_[i];
+    bool ok = false;
+    if (!e.image) {
+        if (!OpenClipboardRetry(notify_)) return false;
+        EmptyClipboard();
+        ok = SetGlobalFormat(CF_UNICODETEXT, e.text.c_str(), (e.text.size() + 1) * sizeof(wchar_t));
+        CloseClipboard();
+    } else {
+        std::vector<BYTE> px;
+        int w = 0, h = 0;
+        if (!LoadPngBgra(e.png, px, w, h)) return false;
+        std::vector<BYTE> dib(sizeof(BITMAPINFOHEADER) + px.size());
+        auto* bi = reinterpret_cast<BITMAPINFOHEADER*>(dib.data());
+        *bi = BITMAPINFOHEADER{};
+        bi->biSize = sizeof(BITMAPINFOHEADER);
+        bi->biWidth = w;
+        bi->biHeight = h;  // bottom-up: the form every program understands
+        bi->biPlanes = 1;
+        bi->biBitCount = 32;
+        bi->biCompression = BI_RGB;
+        bi->biSizeImage = (DWORD)px.size();
+        for (int y = 0; y < h; ++y)
+            memcpy(dib.data() + sizeof(BITMAPINFOHEADER) + (size_t)(h - 1 - y) * w * 4, px.data() + (size_t)y * w * 4, (size_t)w * 4);
+        px.clear();
+        px.shrink_to_fit();
+        // The PNG file too, for programs that prefer it (browsers, chat apps keep the exact pixels and alpha).
+        std::vector<BYTE> pngBytes;
+        if (HANDLE hf = CreateFileW(e.png.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr); hf != INVALID_HANDLE_VALUE) {
+            LARGE_INTEGER sz{};
+            if (GetFileSizeEx(hf, &sz) && sz.QuadPart > 0 && sz.QuadPart < (1ll << 30)) {
+                pngBytes.resize((size_t)sz.QuadPart);
+                DWORD got = 0;
+                if (!ReadFile(hf, pngBytes.data(), (DWORD)pngBytes.size(), &got, nullptr) || got != pngBytes.size()) pngBytes.clear();
+            }
+            CloseHandle(hf);
+        }
+        if (!OpenClipboardRetry(notify_)) return false;
+        EmptyClipboard();
+        ok = SetGlobalFormat(CF_DIB, dib.data(), dib.size());
+        static const UINT fmtPng = RegisterClipboardFormatW(L"PNG");
+        if (ok && !pngBytes.empty()) SetGlobalFormat(fmtPng, pngBytes.data(), pngBytes.size());
+        CloseClipboard();
+    }
     if (ok) selfClipSeq_ = GetClipboardSequenceNumber();  // ignore the update our own write causes
     return ok;
+}
+
+void FileShelf::AddClipText(std::wstring&& text, std::wstring&& src) {
+    if (text.find_first_not_of(L" \t\r\n") == std::wstring::npos) return;
+    for (size_t i = 0; i < clips_.size(); ++i) {
+        if (clips_[i].image || clips_[i].text != text) continue;
+        if (clips_[i].pinned) return;  // a pinned copy already holds it
+        RemoveClipAt(i);               // same text again: it rises to the top
+        break;
+    }
+    ClipEntry e;
+    e.id = nextClipId_++;
+    e.text = std::move(text);
+    e.src = std::move(src);
+    clips_.insert(clips_.begin() + (std::ptrdiff_t)PinnedPrefix(), std::move(e));
+    TrimClips();
+    Changed(false);
+}
+
+void FileShelf::StartClipImage(std::vector<BYTE>&& dib, std::wstring&& src) {
+    if (imgJobs_ >= 2 || dib.empty()) return;  // a burst of huge copies: never queue them up
+    auto job = std::make_unique<ClipImgJob>();
+    job->dib = std::move(dib);
+    job->src = std::move(src);
+    job->hwnd = notify_;
+    job->path = TempDir() + L"Clip_" + Timestamp() + L"_" + std::to_wstring(clipSeq_++) + L".png";
+    HANDLE t = (HANDLE)_beginthreadex(nullptr, 0, ClipImgThread, job.get(), 0, nullptr);
+    if (!t) return;
+    job.release();
+    CloseHandle(t);
+    ++imgJobs_;
+}
+
+void FileShelf::OnClipImage(std::unique_ptr<ClipImageResult> r) {
+    if (imgJobs_ > 0) --imgJobs_;
+    if (!r || !r->ok) return;
+    for (size_t i = 0; i < clips_.size(); ++i) {  // the same picture again: the old entry rises instead
+        ClipEntry& c = clips_[i];
+        if (!c.image || c.hash != r->hash || c.w != r->w || c.h != r->h) continue;
+        DeleteFileW(r->png.c_str());
+        if (!c.pinned && i != PinnedPrefix()) {
+            ClipEntry moved = std::move(c);
+            clips_.erase(clips_.begin() + (std::ptrdiff_t)i);
+            clips_.insert(clips_.begin() + (std::ptrdiff_t)PinnedPrefix(), std::move(moved));
+            Changed(false);
+        }
+        return;
+    }
+    if (paused_) {  // paused while the picture was being encoded
+        DeleteFileW(r->png.c_str());
+        return;
+    }
+    ClipEntry e;
+    e.id = nextClipId_++;
+    e.image = true;
+    e.png = std::move(r->png);
+    e.w = r->w;
+    e.h = r->h;
+    e.bytes = r->bytes;
+    e.hash = r->hash;
+    e.tw = r->tw;
+    e.th = r->th;
+    e.thumb = std::move(r->thumb);
+    e.src = std::move(r->src);
+    clips_.insert(clips_.begin() + (std::ptrdiff_t)PinnedPrefix(), std::move(e));
+    TrimClips();
+    Changed(false);
 }
 
 void FileShelf::OnClipboardUpdate() {
@@ -604,15 +928,19 @@ void FileShelf::OnClipboardUpdate() {
         }
     }
 
-    if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) return;
+    if (paused_) return;
     static const UINT fmtExclude = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
     static const UINT fmtNoHistory = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
     if (IsClipboardFormatAvailable(fmtExclude)) return;  // password managers opt out like this
+    const bool hasText = IsClipboardFormatAvailable(CF_UNICODETEXT);
+    const bool hasDib = !hasText && IsClipboardFormatAvailable(CF_DIB);  // text wins: Office puts both on the clipboard
+    if (!hasText && !hasDib) return;
+    if (SourceExcluded()) return;
+    std::wstring src = SourceExe();
 
-    bool open = false;
-    for (int t = 0; t < 5 && !(open = OpenClipboard(notify_)); ++t) Sleep(4);
-    if (!open) return;
+    if (!OpenClipboardRetry(notify_)) return;
     std::wstring text;
+    std::vector<BYTE> dib;
     bool skip = false;
     if (HGLOBAL hh = GetClipboardData(fmtNoHistory)) {
         if (const DWORD* v = static_cast<const DWORD*>(GlobalLock(hh))) {
@@ -620,25 +948,29 @@ void FileShelf::OnClipboardUpdate() {
             GlobalUnlock(hh);
         }
     }
-    if (!skip) {
+    if (!skip && hasText) {
         if (HGLOBAL g = GetClipboardData(CF_UNICODETEXT)) {
             if (const wchar_t* p = static_cast<const wchar_t*>(GlobalLock(g))) {
                 const size_t maxc = GlobalSize(g) / sizeof(wchar_t);
                 size_t n = 0;
-                while (n < maxc && n < kClipMaxChars && p[n]) ++n;  // 1 KB cap per snippet
-                text.assign(p, n);
+                while (n < maxc && n <= kClipMaxChars && p[n]) ++n;
+                if (n <= kClipMaxChars) text.assign(p, n);  // too long: not recorded at all, never cut in half
+                GlobalUnlock(g);
+            }
+        }
+    } else if (!skip && hasDib) {
+        if (HGLOBAL g = GetClipboardData(CF_DIB)) {
+            const SIZE_T sz = GlobalSize(g);
+            if (const BYTE* p = static_cast<const BYTE*>(GlobalLock(g))) {
+                if (sz > sizeof(BITMAPINFOHEADER) && sz < (160ull << 20)) dib.assign(p, p + sz);  // raw copy: the heavy work runs off-thread
                 GlobalUnlock(g);
             }
         }
     }
     CloseClipboard();
 
-    if (text.find_first_not_of(L" \t\r\n") == std::wstring::npos) return;
-    if (!clips_.empty() && clips_.front() == text) return;
-    clips_.erase(std::remove(clips_.begin(), clips_.end(), text), clips_.end());
-    clips_.insert(clips_.begin(), std::move(text));
-    if (clips_.size() > kClipSlots) clips_.resize(kClipSlots);
-    Changed(false);
+    if (hasText) AddClipText(std::move(text), std::move(src));
+    else StartClipImage(std::move(dib), std::move(src));
 }
 
 // ---------------------------------------------------------------- message entry point
@@ -658,6 +990,9 @@ bool FileShelf::HandleMessage(UINT m, WPARAM w, LPARAM l) {
             }
             return true;
         }
+        case WM_SHELF_CLIPIMG:
+            OnClipImage(std::unique_ptr<ClipImageResult>(reinterpret_cast<ClipImageResult*>(l)));
+            return true;
         case WM_CLIPBOARDUPDATE:
             OnClipboardUpdate();
             return true;
