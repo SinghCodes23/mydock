@@ -438,7 +438,9 @@ DWORD FileShelf::DragOut(const std::vector<std::wstring>& paths) {
             ComPtr<IDropSource> src;
             src.Attach(new DropSource());
             // COPY only: dragging out must never move or delete the user's originals.
-            const HRESULT hr = DoDragDrop(data.Get(), src.Get(), DROPEFFECT_COPY, &effect);
+            // SHDoDragDrop (not plain DoDragDrop) builds the shell's own drag image from the files: the real
+            // thumbnails, stacked, with a count badge for several files, like dragging out of Explorer.
+            const HRESULT hr = SHDoDragDrop(nullptr, data.Get(), src.Get(), DROPEFFECT_COPY, &effect);
             if (hr != DRAGDROP_S_DROP) effect = 0;
         }
     }

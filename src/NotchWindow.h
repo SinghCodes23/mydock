@@ -98,6 +98,7 @@ private:
     float HintAlpha() const;
     bool HintBusy() const;
     void ShowHint();
+    void ArmHoverIfOver();       // a cursor resting on the pill produces no mouse move: start the hover timer ourselves
     void PumpMain();             // frame pump thread: wakes the UI once per display refresh while animating
     void EnsurePump();
     void StopPump();
@@ -219,6 +220,7 @@ private:
     bool clickThrough_ = false;
     bool tracking_ = false;
     bool hoverArmed_ = false;
+    float hoverArmT_ = 0.f;  // when the hover timer was armed: an old flag is treated as stale
 
     // rubber-band pull
     bool pressing_ = false;
@@ -255,6 +257,9 @@ private:
     HANDLE pumpWake_ = nullptr;
     std::atomic<bool> pumpRun_{false}, pumpQuit_{false}, framePending_{false};
     bool showFps_ = false;
+    mutable int dbgSrc_ = 0;      // last wheel message: device Windows reported, amount, axis and our verdict
+    int dbgDelta_ = 0;
+    bool dbgHoriz_ = false, dbgPad_ = false;
     float fps_ = 0.f;
     mutable std::wstring dbgText_;
     DockBtn hoverBtn_ = DockBtn::None;

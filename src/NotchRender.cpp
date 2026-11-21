@@ -404,7 +404,7 @@ void Renderer::Draw(const Scene& s) {
     }
     if (s.debugText && !s.debugText->empty() && s.progress > 0.5f) {
         dc_->SetTransform(D2D1::Matrix3x2F::Translation(x0, 0.f));
-        Text(s.debugText->c_str(), (UINT32)s.debugText->size(), fSmall_.Get(), D2D1::RectF(0.f, 0.f, w, 12.f), White(0.5f));
+        Text(s.debugText->c_str(), (UINT32)s.debugText->size(), fSmall_.Get(), D2D1::RectF(6.f, 0.f, w - 6.f, 12.f), White(0.5f));
     }
     dc_->SetTransform(D2D1::Matrix3x2F::Identity());
 
@@ -582,7 +582,7 @@ void Renderer::DrawDock(float w, float h, float a, const DockScene& d) {
 
     if (clipVisible && shelfVisible && R.split > 8.f && R.split < w - 8.f) {  // divider between the halves
         brush_->SetColor(White(0.10f * a));
-        dc_->FillRectangle(D2D1::RectF(R.split - 0.5f, 40.f, R.split + 0.5f, 128.f), brush_.Get());
+        dc_->FillRectangle(D2D1::RectF(R.split - 0.5f, 40.f, R.split + 0.5f, 122.f), brush_.Get());
     }
 
     // ---- clipboard half
@@ -590,7 +590,7 @@ void Renderer::DrawDock(float w, float h, float a, const DockScene& d) {
         const float cx0 = R.cx0, cx1 = R.cx1;
         dc_->PushAxisAlignedClip(D2D1::RectF(0.f, 34.f, std::max(0.f, R.split - 4.f), h), D2D1_ANTIALIAS_MODE_ALIASED);
         if (nclips == 0) {
-            Text(L"Copied text appears here", 24, fSmall_.Get(), D2D1::RectF(cx0, 44.f, cx1, 128.f), White(0.5f * a));
+            Text(L"Copied text appears here", 24, fSmall_.Get(), D2D1::RectF(cx0, 44.f, cx1, 120.f), White(0.5f * a));
         } else for (size_t i = 0; i < nclips && i < FileShelf::kClipSlots; ++i) {
             const D2D1_RECT_F r = ClipRowIn(cx0, cx1, (int)i);
             const bool flash = (int)i == d.flashClip;
@@ -612,7 +612,7 @@ void Renderer::DrawDock(float w, float h, float a, const DockScene& d) {
         if (n == 0) {
             // The drop zone: dashed border that marches while a file hovers, light that follows the cursor,
             // a tray whose arrow lifts, and a label that counts the files.
-            const D2D1_RECT_F z = D2D1::RectF(sx0, 44.f, sx1, 126.f);
+            const D2D1_RECT_F z = D2D1::RectF(sx0, 44.f, sx1, 120.f);
             const float hot = Clamp01(d.dragAnim);
             brush_->SetColor(White((0.025f + 0.02f * hot) * a));
             dc_->FillRoundedRectangle(D2D1::RoundedRect(z, 14.f, 14.f), brush_.Get());
@@ -639,7 +639,7 @@ void Renderer::DrawDock(float w, float h, float a, const DockScene& d) {
         } else {
             const float frac = std::fmod(std::max(0.f, d.scrollPx), 79.f);
             const size_t first = (size_t)(std::max(0.f, d.scrollPx) / 79.f);
-            dc_->PushAxisAlignedClip(D2D1::RectF(sx0 - 6.f, 34.f, sx1 + 6.f, 133.f), D2D1_ANTIALIAS_MODE_ALIASED);
+            dc_->PushAxisAlignedClip(D2D1::RectF(sx0 - 6.f, 34.f, sx1 + 6.f, 125.f), D2D1_ANTIALIAS_MODE_ALIASED);
             for (int slot = 0; slot <= fit; ++slot) {  // one extra slot: the tile sliding in at the edge
                 const size_t idx = first + (size_t)slot;
                 if (idx >= n) break;
@@ -705,7 +705,7 @@ void Renderer::DrawDock(float w, float h, float a, const DockScene& d) {
             }
             const float contentW = (float)n * 79.f - 7.f, viewW = sx1 - sx0;
             if (contentW > viewW + 0.5f) {  // thin scroll indicator
-                const float x0 = sx0, x1 = sx1, y = 130.f;
+                const float x0 = sx0, x1 = sx1, y = 125.f;
                 brush_->SetColor(White(0.08f * a));
                 dc_->FillRectangle(D2D1::RectF(x0, y, x1, y + 2.f), brush_.Get());
                 const float thumbW = (x1 - x0) * viewW / contentW;
