@@ -51,10 +51,10 @@ inline DeckRegions Deck(float w, float view) {
     return {split, 16.f, split - 8.f - 8.f * f, split + 8.f + 8.f * (1.f - f), w - 16.f};
 }
 inline int TilesFit(float sx0, float sx1) { return std::max(1, (int)((sx1 - sx0 + 7.f) / 79.f)); }
-inline D2D1_RECT_F TileIn(float sx0, int slot) { float x = sx0 + slot * 79.f; return {x, 40.f, x + 72.f, 128.f}; }
+inline D2D1_RECT_F TileIn(float sx0, int slot) { float x = sx0 + slot * 79.f; return {x, 40.f, x + 72.f, 122.f}; }
 inline D2D1_RECT_F TileCloseIn(float sx0, int slot) { D2D1_RECT_F t = TileIn(sx0, slot); return {t.right - 20.f, t.top + 2.f, t.right - 2.f, t.top + 20.f}; }
-inline D2D1_RECT_F ClipRowIn(float cx0, float cx1, int i) { float y = 40.f + i * 24.f; return {cx0, y, cx1, y + 22.f}; }
-inline D2D1_RECT_F BottomBarIn(float sx0, float sx1) { return {sx0, 133.f, sx1, 157.f}; }
+inline D2D1_RECT_F ClipRowIn(float cx0, float cx1, int i) { float y = 40.f + i * 21.f; return {cx0, y, cx1, y + 19.f}; }
+inline D2D1_RECT_F BottomBarIn(float sx0, float sx1) { return {sx0, 129.f, sx1, 145.f}; }
 inline bool Contains(const D2D1_RECT_F& r, float x, float y) {
     return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
 }

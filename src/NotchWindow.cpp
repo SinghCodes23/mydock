@@ -18,7 +18,7 @@ namespace {
 constexpr wchar_t kClass[] = L"MyDockNotchWindow";
 constexpr UINT_PTR IDT_ANIM = 1;  // unused since the frame pump; kept so old message routes still compile
 constexpr UINT WM_FRAME = WM_APP + 1;
-constexpr float kSwipeMin = 40.f;      // wheel units of travel before a touchpad swipe counts
+constexpr float kSwipeMin = 100.f;      // wheel units of travel before a touchpad swipe counts
 constexpr float kStickySplit = 1.8f;   // leaving the Split takes this many times the normal swipe travel
 constexpr float kStepCooldown = 0.08f; // seconds after a step before the next swipe counts
 constexpr float kPreviewSec = 3.0f;    // how long the idle notification preview stays
@@ -370,10 +370,12 @@ void NotchWindow::OnStripEvent(StripEvent e) {
     if (dormant_) return;
     switch (e) {
         case StripEvent::Hover:
-            if (guard_.mode != ContextMode::FullscreenVideo) return;  // peek only in fullscreen video
+            // The strip stands in for the pill whenever the pill is click-through (browser or fullscreen video)
+            if (guard_.mode != ContextMode::FullscreenVideo && guard_.mode != ContextMode::BrowserClickThrough) return;
             if (expanded_) { KillTimer(hwnd_, IDT_HOVER_OUT); return; }
-            if (cfg_.expandOnHover && !hoverArmed_) {
+            if (cfg_.expandOnHover && (!hoverArmed_ || NowSec() - hoverArmT_ > 1.5f)) {
                 hoverArmed_ = true;
+                hoverArmT_ = NowSec();
                 SetTimer(hwnd_, IDT_HOVER_IN, (UINT)cfg_.hoverDelayMs, nullptr);
             }
             break;
@@ -385,7 +387,7 @@ void NotchWindow::OnStripEvent(StripEvent e) {
             if (expanded_ && !dragActive_ && !CursorOverPill()) ArmCollapse();
             break;
         case StripEvent::Click:
-            if (guard_.mode == ContextMode::FullscreenVideo && !expanded_) Expand();
+            if ((guard_.mode == ContextMode::FullscreenVideo || guard_.mode == ContextMode::BrowserClickThrough) && !expanded_) Expand();
             break;
     }
 }
@@ -498,6 +500,8 @@ void NotchWindow::GoTo(int slide, int view) {
     const int n = (int)slideIds_.size();
     if (n == 0) return;
     if (view >= 1 && view_ < 1) ShowHint();
+    // leaving the shelf (to Split, or to another slide) hands the notch back to Music on its next opening
+    if ((view_ == 2 && view < 2) || (slideIndex_ == ClipSlide() && slide != slideIndex_)) shelfPriority_ = false;
     slideIndex_ = std::clamp(slide, 0, n - 1);
     view_ = std::clamp(view, 0, 2);
     wheelAccum_ = 0;
@@ -507,21 +511,25 @@ void NotchWindow::GoTo(int slide, int view) {
 }
 
 void NotchWindow::Navigate(int step) {
+    if (!step) return;
     const int clip = ClipSlide(), n = (int)slideIds_.size();
     const int dir = step > 0 ? 1 : -1;
-    for (int k = 0; k < std::abs(step); ++k) {
-        if (OnClipSlide()) {
-            const int maxView = (!shelf_.Empty() || dragActive_) ? 2 : 0;
-            if (dir > 0 && view_ < maxView) GoTo(slideIndex_, view_ + 1);
-            else if (dir > 0 && slideIndex_ < n - 1) {
-                shelfPriority_ = false;  // swiping out of the shelf clears its priority: the notch lands on Music from now on
+    const bool files = !shelf_.Empty() || dragActive_;
+    if (OnClipSlide()) {
+        if (dir > 0) {
+            if (files) {
+                if (view_ < 2) GoTo(slideIndex_, view_ + 1);  // Clipboard -> Split -> Shelf
+                else if (slideIndex_ < n - 1) GoTo(slideIndex_ + 1, 0);  // out of the Shelf: needs the heavy swipe (see OnWheel)
+            } else if (slideIndex_ < n - 1) {
                 GoTo(slideIndex_ + 1, view_);
-            } else if (dir < 0 && view_ > 0) GoTo(slideIndex_, view_ - 1);
-        } else if (dir < 0 && clip >= 0 && slideIndex_ - 1 == clip) {
-            GoTo(clip, shelf_.Empty() ? 0 : 1);  // back to the clipboard: files show the split
-        } else {
-            GoTo(slideIndex_ + dir, view_);
+            }
+        } else if (view_ > 0) {
+            GoTo(slideIndex_, view_ - 1);
         }
+    } else if (dir < 0 && clip >= 0 && slideIndex_ - 1 == clip) {
+        GoTo(clip, files ? 1 : 0);  // back to the clipboard: files show the split
+    } else {
+        GoTo(slideIndex_ + dir, view_);
     }
 }
 
@@ -570,8 +578,9 @@ void NotchWindow::OnMouseMove(int x, int y, WPARAM keys) {
         return;
     }
     if (!expanded_) {
-        if (cfg_.expandOnHover && !hoverArmed_) {
+        if (cfg_.expandOnHover && (!hoverArmed_ || NowSec() - hoverArmT_ > 1.5f)) {  // a stale flag can never block hover for good
             hoverArmed_ = true;
+            hoverArmT_ = NowSec();
             SetTimer(hwnd_, IDT_HOVER_IN, (UINT)cfg_.hoverDelayMs, nullptr);
         }
     } else {
@@ -613,7 +622,7 @@ NotchWindow::DockHit NotchWindow::HitDock(int x, int y) const {
                 if (Contains(TileIn(R.sx0 - frac, slot), xl, yl)) { h.tile = idx; return h; }
             }
         }
-        if (!items.empty() && Contains(D2D1_RECT_F{R.sx0, 40.f, R.sx1, 131.f}, xl, yl)) h.area = true;
+        if (!items.empty() && Contains(D2D1_RECT_F{R.sx0, 40.f, R.sx1, 124.f}, xl, yl)) h.area = true;
     } else if (view_ <= 1 && xl < R.split) {  // clipboard half
         const int n = (int)std::min(shelf_.Clips().size(), FileShelf::kClipSlots);
         for (int i = 0; i < n; ++i)
@@ -645,7 +654,7 @@ void NotchWindow::UpdateMarquee(int x, int y) {
     ToPillLocal(x, y, xl, yl);
     const DeckRegions R = Deck(sw_.x, sview_.x);
     mqX1_ = std::clamp(xl, R.sx0, R.sx1);
-    mqY1_ = std::clamp(yl, 40.f, 128.f);
+    mqY1_ = std::clamp(yl, 40.f, 120.f);
     const float l = std::min(mqX0_, mqX1_), r = std::max(mqX0_, mqX1_);
     const float t = std::min(mqY0_, mqY1_), b = std::max(mqY0_, mqY1_);
     sel_ = mqBase_;
@@ -668,7 +677,7 @@ void NotchWindow::UpdateHover(int x, int y) {
         float xl, yl;
         ToPillLocal(x, y, xl, yl);
         const DeckRegions R = Deck(sw_.x, sview_.x);
-        hh = xl >= R.sx0 && xl <= R.sx1 && yl >= 131.f && yl <= 160.f;
+        hh = xl >= R.sx0 && xl <= R.sx1 && yl >= 124.f && yl <= 148.f;
     }
     const bool chipOn = ChipHit(x, y);
     if (chipOn != chipHover_) { chipHover_ = chipOn; StartAnim(); }
@@ -757,7 +766,7 @@ void NotchWindow::OnLButtonDown(int x, int y) {
         ToPillLocal(x, y, xl, yl);
         const DeckRegions R = Deck(sw_.x, sview_.x);
         mqX0_ = mqX1_ = std::clamp(xl, R.sx0, R.sx1);
-        mqY0_ = mqY1_ = std::clamp(yl, 40.f, 128.f);
+        mqY0_ = mqY1_ = std::clamp(yl, 40.f, 120.f);
         mqBase_ = ctrl ? sel_ : std::unordered_set<uint32_t>{};
         sel_ = mqBase_;
         marquee_ = true;
@@ -1013,36 +1022,66 @@ void NotchWindow::OnShelfChanged(bool added) {
     Invalidate();
 }
 
-// Asks Windows which device sent the wheel message (touchpad or mouse). Falls back to the step size
-// (a real wheel reports whole 120 notches) when the call is missing or the source is unknown.
+// Which device sent this wheel message? Windows can say (touchpad / mouse) but some drivers report a touchpad as a
+// mouse, so the amount is checked too: a real wheel notch is a whole multiple of 120.
 bool NotchWindow::IsTouchpad(int delta) const {
     struct MsgSource { int deviceType; int originId; };
     using Fn = BOOL(WINAPI*)(MsgSource*);
     static const Fn fn = (Fn)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetCurrentInputMessageSource");
+    int src = 0;
     if (fn) {
-        MsgSource src{};
-        if (fn(&src)) {
-            constexpr int kMouse = 2, kTouchpad = 16;
-            if (src.deviceType == kTouchpad) return true;
-            if (src.deviceType == kMouse) return false;
-        }
+        MsgSource m{};
+        if (fn(&m)) src = m.deviceType;
     }
-    return delta != 0 && std::abs(delta) % WHEEL_DELTA != 0;
+    dbgSrc_ = src;
+    if (src == 16) return true;  // IMDT_TOUCHPAD
+    const bool wholeNotch = delta != 0 && std::abs(delta) % WHEEL_DELTA == 0;
+    return !wholeNotch;
 }
 
 void NotchWindow::OnWheel(int delta, bool horizontal, bool shift) {
     if (!expanded_ || editMode_) return;
-    if (notifOpen_) {  // the list scrolls, one row per notch
-        notifScrollT_ = std::clamp(notifScrollT_ - (float)delta / (float)WHEEL_DELTA, 0.f, NotifMaxScroll());
-        StartAnim();
+    (void)shift;
+    const float now = NowSec();
+    const bool pad = IsTouchpad(delta);
+    dbgDelta_ = delta;
+    dbgHoriz_ = horizontal;
+    dbgPad_ = pad;
+    const float units = (float)(horizontal ? delta : -delta);  // positive = towards the right / further along
+    const float mag = std::fabs(units), sgn = units > 0.f ? 1.f : -1.f;
+
+    // One rule for every device: events closer than 0.10 s form one gesture, and a gesture is at most ONE step.
+    // The rest of it (a touchpad's fading tail included) is thrown away. A new gesture starts after a quiet gap,
+    // or on a clear reversal / a fresh, much stronger push inside the tail.
+    const bool quiet = gTail_ < 0.f || now - gTail_ > 0.10f;
+    const bool fresh = gMode_ == 2 && pad && ((sgn != gSign_ && mag >= 25.f) || mag > 3.f * gEma_ + 25.f);
+    if (quiet || fresh) {
+        gT0_ = now;
+        gAccum_ = 0.f;
+        gMode_ = 0;
+        gEma_ = mag;
+    } else {
+        gEma_ = gEma_ * 0.5f + mag * 0.5f;
+    }
+    gTail_ = now;
+
+    if (notifOpen_) {  // the list: vertical scrolls it, a horizontal swipe closes it and is used up
+        if (!horizontal) {
+            notifScrollT_ = std::clamp(notifScrollT_ - (float)delta / (float)WHEEL_DELTA, 0.f, NotifMaxScroll());
+            StartAnim();
+            return;
+        }
+        if (gMode_ == 2) return;
+        gAccum_ += units;
+        if (!pad || std::fabs(gAccum_) >= kSwipeMin) {
+            gMode_ = 2;
+            gSign_ = sgn;
+            CloseNotifList();
+            StartAnim();
+        }
         return;
     }
-    (void)shift;
-    // units: positive = towards the right / further along. A real wheel reports whole 120 notches; a touchpad
-    // reports many small deltas plus an inertia tail after the fingers lift.
-    const float now = NowSec();
-    const float units = (float)(horizontal ? delta : -delta);
-    const bool mouse = !IsTouchpad(delta);
+
     const bool shelfScrollable = InputDockReady() && view_ == 2 && ShelfMaxPx(2) > 0.5f;
     auto scrollShelf = [&](float px) {
         shelfPosT_ = std::clamp(shelfPosT_ + px, 0.f, ShelfMaxPx(2));
@@ -1051,43 +1090,30 @@ void NotchWindow::OnWheel(int delta, bool horizontal, bool shift) {
         ClearHover();
         StartAnim();
     };
-
-    if (mouse) {
-        if (shelfScrollable) {  // one tile per notch; only a fresh notch at either end moves on to the next view
-            const bool atEdge = (units < 0.f && shelfPosT_ <= 0.5f) || (units > 0.f && shelfPosT_ >= ShelfMaxPx(2) - 0.5f);
-            if (!atEdge) { scrollShelf(units / (float)WHEEL_DELTA * 79.f); return; }
+    if (!horizontal) {
+        if (pad) {  // a vertical touchpad swipe only scrolls a long shelf; it never changes slide
+            if (shelfScrollable) scrollShelf(units * kPadPx);
+            return;
+        }
+        if (shelfScrollable) {  // mouse wheel on a long shelf: one tile per notch; the start edge moves back to the Split
+            const bool atStart = units < 0.f && shelfPosT_ <= 0.5f;
+            const bool atEnd = units > 0.f && shelfPosT_ >= ShelfMaxPx(2) - 0.5f;
+            if (atEnd) return;  // the shelf is the last stop on this slide
+            if (!atStart) { scrollShelf(units / (float)WHEEL_DELTA * 79.f); return; }
             if (now - scrollInputT_ < 0.35f) return;
         }
-        if (now - mouseStepT_ < 0.16f) return;  // a hard spin cannot run through the whole deck
-        mouseStepT_ = now;
-        Navigate(units > 0.f ? 1 : -1);
-        return;
     }
 
-    // touchpad: a horizontal swipe is exactly one step; a vertical swipe only scrolls a long shelf
-    if (!horizontal) {
-        if (shelfScrollable) scrollShelf(units * kPadPx);
-        return;
-    }
-
-    const float mag = std::fabs(units);
-    const float sgn = units > 0.f ? 1.f : -1.f;
-    const bool quiet = gTail_ < 0.f || now - gTail_ > 0.06f;
-    // a new swipe starts after a short quiet gap, on a reversal, or on a fresh push stronger than the fading tail
-    const bool fresh = gMode_ == 2 && ((sgn != gSign_ && mag >= 8.f) || mag > 2.0f * gEma_ + 8.f);
-    if (quiet || fresh || gMode_ == 0) {
-        if (quiet || fresh) { gT0_ = now; gAccum_ = 0.f; gMode_ = 0; }
-    }
-    gTail_ = now;
-    gEma_ = gEma_ * 0.5f + mag * 0.5f;
-    if (gMode_ == 2) return;  // already stepped for this swipe: swallow the rest of it
+    if (gMode_ == 2) return;  // this gesture already made its step
+    // The shelf holds: leaving it towards Music takes a fresh heavy swipe, never the tail of the one that just arrived
+    if (OnClipSlide() && view_ == 2 && sgn > 0.f && lastStepT_ >= 0.f && now - lastStepT_ < 0.6f) return;
     gSign_ = sgn;
     gAccum_ += units;
-    const float need = (view_ == 1 && OnClipSlide()) ? kSwipeMin * kStickySplit : kSwipeMin;  // the Split holds on a bit harder
-    if (std::fabs(gAccum_) < need) return;
-    gSpeed_ = std::fabs(gAccum_) / std::max(now - gT0_, 0.016f);
+    // a notch is exact (one event, one step); a touchpad has to travel a real distance, and the Split and the Shelf hold harder
+    const float need = pad ? ((OnClipSlide() && view_ >= 1) ? kSwipeMin * kStickySplit : kSwipeMin) : 0.f;
+    if (pad && std::fabs(gAccum_) < need) return;
     gMode_ = 2;
-    gSign_ = gAccum_ > 0.f ? 1.f : -1.f;
+    gSpeed_ = std::fabs(gAccum_) / std::max(now - gT0_, 0.016f);
     if (lastStepT_ >= 0.f && now - lastStepT_ < kStepCooldown) return;
     lastStepT_ = now;
     Navigate(gAccum_ > 0.f ? 1 : -1);
@@ -1117,6 +1143,7 @@ void NotchWindow::ShowContextMenu() {
     else if (id == 3) NotifyArrived();
     else if (id == 4) MarkNotifsRead();
     else if (id == 5) ClearNotifs();
+    ArmHoverIfOver();
 }
 
 // ------------------------------------------------------------------ notification visuals
@@ -1217,11 +1244,19 @@ bool NotchWindow::BannerWanted() const {
     return !expanded_ && !dormant_ && unread_ > 0 && !notifs_.empty() && !notifs_.back().read && !NotifDnd() && NotifAge() < kPreviewSec;
 }
 
+void NotchWindow::ArmHoverIfOver() {
+    if (expanded_ || dormant_ || (hoverArmed_ && NowSec() - hoverArmT_ <= 1.5f) || !cfg_.expandOnHover || !CursorOverPill()) return;
+    hoverArmed_ = true;
+    hoverArmT_ = NowSec();
+    SetTimer(hwnd_, IDT_HOVER_IN, (UINT)cfg_.hoverDelayMs, nullptr);
+}
+
 void NotchWindow::SyncBanner() {
     const bool want = BannerWanted();
     if (want == bannerWide_) return;
     bannerWide_ = want;
     Retarget();
+    if (want) ArmHoverIfOver();
 }
 
 void NotchWindow::MarkNotifsRead() {
@@ -1505,7 +1540,7 @@ Scene NotchWindow::BuildScene() const {
     dbgText_.clear();
     if (showFps_) {
         wchar_t b[96];
-        swprintf_s(b, L"%.0f fps \u00B7 last swipe %.0f u/s", fps_, gSpeed_);
+        swprintf_s(b, L"%.0f fps \u00B7 wheel %d %s %s src %d", fps_, dbgDelta_, dbgHoriz_ ? L"H" : L"V", dbgPad_ ? L"pad" : L"notch", dbgSrc_);
         dbgText_ = b;
     }
     s.debugText = showFps_ ? &dbgText_ : nullptr;

@@ -95,3 +95,18 @@ Legend: [x] built, [ ] planned. Phase numbers match `docs/PHASES.md`.
 - If the notch opens while a notification is unread, the logo glides to a chip left of the bell (newest unread only, 3 s, longer while hovered), then shrinks into the bell. Clicking the chip opens the app; header buttons slide left to make room.
 - Idle pill with staged files is 16 px wider; the count is a badge on the tray icon's corner.
 - Opening an app raises it even though the notch never takes focus (AttachThreadInput workaround).
+
+## Round 3: one gesture rule, linear clipboard slide
+- Every wheel/swipe device uses one rule: events < 0.10 s apart are one gesture and a gesture makes at most one step; its tail is discarded. A reversal or a much stronger push starts a new one. A mouse notch is exact (first event steps); a touchpad needs ~100 units of travel (x1.8 to leave the Split or the Shelf).
+- Vertical touchpad swipes never navigate: they scroll a long shelf (Shelf view) or the notification list. Mouse wheel navigates (and scrolls tiles on a long shelf).
+- Clipboard slide: Clipboard <-> Split <-> Shelf. The Shelf is the last stop with files staged: Music is reached from its nav icon (or when the shelf is empty). Leaving the shelf clears its priority, so the notch opens on Music next time.
+- Notification list: vertical scrolls, a horizontal swipe closes it (marks read) and is used up; the next swipe navigates.
+- Show FPS also prints the raw wheel event (amount, axis, device Windows reported, our verdict).
+- Layout: tiles are 82 DIP tall, the scroll line and hint moved up, clipboard rows are 21 DIP apart, so nothing touches the nav icons.
+- A cursor resting on the pill now starts the hover timer after the context menu closes and when a preview widens the pill (no mouse move is generated in those cases).
+- Dragging files out uses SHDoDragDrop, so the shell draws the real thumbnails with a count badge.
+
+## Round 4
+
+- Shelf -> Music: from the shelf a fresh, heavy right-to-left swipe (1.8x the normal travel) goes on to Music. The tail of the swipe that arrived at the shelf is ignored for 0.6 s, so the shelf still holds.
+- Hover: the top-edge strip now also opens the notch while the pill is click-through (browser in front), and a stale "hover armed" flag expires after 1.5 s so hover can never stay dead.
