@@ -54,3 +54,44 @@ Legend: [x] built, [ ] planned. Phase numbers match `docs/PHASES.md`.
 ## Ideas (not committed)
 - Text snip (offline OCR on a screenshot), paste stack, shelf quick actions (resize / convert), meeting mode (mic button when a call app runs)
 - Start with Windows, release zip from GitHub Actions
+
+## Notification app logo + click-to-open
+- List rows show the source app's logo (unread = orange dot on the logo); clicking a row opens that app and marks it read.
+- A new notification replaces the idle "mydock" label with its app logo + name for ~5 s (clickable, opens the app). Hover does not expand the pill during that time. Do Not Disturb shows no preview.
+- `AddNotification(app, title, target)` is the entry point Phase 4 will call; `target` is an exe path or `shell:AppsFolder\<AUMID>`.
+- Right-click "Test notification" cycles through Notepad, Paint, Explorer, Calculator and Task Manager so logos and clicks are real.
+
+## Clipboard slide + split view (PR 1)
+- Deck order: `Clipboard | Music | Control Centre | ...`. The old File Dock takeover and its tabs are gone; the shelf lives on the clipboard slide.
+- The clipboard slide has three views: Clipboard-full, Split (clipboard left, shelf right) and Shelf-full. Swipe or wheel moves between them with an animation (the halves trade width).
+- Files staged or dragged in: the notch opens on Shelf-full. Swiping out of it clears that priority, so the notch opens on Music afterwards. Staging another file re-arms it. Coming back to the clipboard slide with files shows the Split.
+- When the last file leaves, the shelf half slides shut and the clipboard grows to fill the width (no jump to Music).
+- On the shelf, the wheel/swipe scrolls the tiles first and changes view only at the end.
+- Header: label per half, icon buttons Zip / Snip (scissors) / Clear. Clear clears the clipboard in the Clipboard view and the shelf in Split / Shelf views.
+- Idle pill: a tray icon with a file-count badge while files are staged.
+
+## Swipe, scroll and frame pacing
+- One precise touchpad swipe = one step (Clipboard / Split / Shelf / next slide). The rest of that swipe and its inertia tail are ignored until the touchpad is quiet for 150 ms. A minimum travel (`kSwipeMin`) ignores accidental brushes.
+- In Split, one swipe opens the full shelf. Tile scrolling only happens in Shelf-full.
+- A flick on a long shelf scrolls it smoothly (1:1 with the fingers, then the system's inertia). A precise swipe still changes view. Tune `kFlickSpeed` / `kPadPx` in `NotchWindow.cpp`.
+- A real mouse wheel: one step per notch (with a short gap), or one tile per notch on a long shelf.
+- Frames are paced by the display: a pump thread sleeps on an event and, only while something animates, wakes the UI once per `DwmFlush` (60/144/165 Hz). Right-click > Show FPS prints the live rate and the last swipe's class/speed at the top of the open notch.
+
+## Navigation rules (final for now)
+- Touchpad: a horizontal swipe is exactly one step; a vertical two-finger swipe scrolls a long shelf (when it does not fit). After a step, swipes are ignored for 0.35 s. Leaving the Split takes 2.5x the normal swipe travel (it "holds").
+- Shelf-full: swipe left = Split, swipe right = Music. Mouse wheel scrolls tiles; a fresh notch at either end moves on.
+- After a scroll the shelf eases onto the nearest tile edge (magnet) when the glide ends.
+- The bottom nav icons are clickable. Landing on the clipboard from elsewhere shows the Split when files are staged.
+- The how-to hint under the shelf shows for ~4 s after files arrive or the shelf opens, and again while hovering the bottom strip.
+
+## Notifications while files are staged
+- The shelf keeps priority: a notification never changes the slide or the view. Collapsed: the idle pill grows ~34 DIP on each side (app logo left, bell right; the label and the files badge stay). Expanded: the bell + glow + count show on every slide, and the list opens over the shelf.
+
+## Round 2 rules (input, preview, chip)
+- Input is never starved by animation: the frame pump posts the next frame only after the UI finished the current one.
+- Touchpad: horizontal swipe = one step (a fresh push or a reversal counts as a new swipe even inside the inertia tail; 80 ms lock; the Split holds 1.8x). Vertical swipe only scrolls a long shelf, never navigates.
+- Mouse (detected through GetCurrentInputMessageSource, size heuristic as fallback): wheel = one step per notch (tiles on a long shelf, a fresh notch at either end moves on). Back / forward side buttons = one view left / right. Nav icons are clickable.
+- Idle notification preview: 3 s, the pill widens, app logo on the left, bell on the right. Clickable from the first frame; hover waits 0.5 s before expanding so the logo can be clicked first.
+- If the notch opens while a notification is unread, the logo glides to a chip left of the bell (newest unread only, 3 s, longer while hovered), then shrinks into the bell. Clicking the chip opens the app; header buttons slide left to make room.
+- Idle pill with staged files is 16 px wider; the count is a badge on the tray icon's corner.
+- Opening an app raises it even though the notch never takes focus (AttachThreadInput workaround).

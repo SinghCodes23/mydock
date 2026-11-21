@@ -14,6 +14,8 @@ struct IDropSink {
     virtual void OnDragLeave() = 0;
     virtual void OnDrop(std::vector<std::wstring>&& paths) = 0;
     virtual bool AcceptsDrop() const = 0;  // false while hidden or while we are the drag source
+    virtual void OnDragFiles(int /*count*/) {}      // number of files being dragged (0 = unknown), sent before OnDragEnter
+    virtual void OnDragMove(POINT /*screen*/) {}    // cursor position while dragging and at the drop
 
 protected:
     ~IDropSink() = default;

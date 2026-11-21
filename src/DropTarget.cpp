@@ -29,19 +29,22 @@ public:
     }
 
     // IDropTarget
-    STDMETHODIMP DragEnter(IDataObject* data, DWORD, POINTL, DWORD* effect) override {
+    STDMETHODIMP DragEnter(IDataObject* data, DWORD, POINTL pt, DWORD* effect) override {
         accept_ = HasFiles(data) && sink_->AcceptsDrop();
         *effect = Pick(*effect);
         if (accept_ && *effect != DROPEFFECT_NONE) {
             entered_ = true;
+            sink_->OnDragFiles(CountFiles(data));
+            sink_->OnDragMove(POINT{pt.x, pt.y});
             sink_->OnDragEnter();
         } else {
             accept_ = false;
         }
         return S_OK;
     }
-    STDMETHODIMP DragOver(DWORD, POINTL, DWORD* effect) override {
+    STDMETHODIMP DragOver(DWORD, POINTL pt, DWORD* effect) override {
         *effect = accept_ ? Pick(*effect) : DROPEFFECT_NONE;
+        if (entered_) sink_->OnDragMove(POINT{pt.x, pt.y});
         return S_OK;
     }
     STDMETHODIMP DragLeave() override {
@@ -49,7 +52,7 @@ public:
         entered_ = accept_ = false;
         return S_OK;
     }
-    STDMETHODIMP Drop(IDataObject* data, DWORD, POINTL, DWORD* effect) override {
+    STDMETHODIMP Drop(IDataObject* data, DWORD, POINTL pt, DWORD* effect) override {
         const bool wasAccepting = accept_;
         entered_ = accept_ = false;
         *effect = wasAccepting ? Pick(*effect) : DROPEFFECT_NONE;
@@ -59,6 +62,7 @@ public:
             *effect = DROPEFFECT_NONE;
             sink_->OnDragLeave();
         } else {
+            sink_->OnDragMove(POINT{pt.x, pt.y});
             sink_->OnDrop(std::move(paths));
         }
         return S_OK;
@@ -73,6 +77,18 @@ private:
     static bool HasFiles(IDataObject* d) {
         FORMATETC f{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
         return d && d->QueryGetData(&f) == S_OK;
+    }
+    static int CountFiles(IDataObject* d) {  // 0 when the source does not hand out the list up front
+        FORMATETC f{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+        STGMEDIUM stg{};
+        if (!d || FAILED(d->GetData(&f, &stg))) return 0;
+        int n = 0;
+        if (HDROP h = (HDROP)GlobalLock(stg.hGlobal)) {
+            n = (int)DragQueryFileW(h, 0xFFFFFFFF, nullptr, 0);
+            GlobalUnlock(stg.hGlobal);
+        }
+        ReleaseStgMedium(&stg);
+        return n;
     }
     static std::vector<std::wstring> Extract(IDataObject* d) {
         std::vector<std::wstring> out;

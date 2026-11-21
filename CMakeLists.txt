@@ -32,6 +32,7 @@ add_executable(mydock WIN32
   src/NotchWindow.cpp
   src/NotchRender.cpp
   src/Icons.cpp
+  src/AppLaunch.cpp
   src/ContextGuard.cpp
   src/DropTarget.cpp
   src/FileShelf.cpp
@@ -39,7 +40,7 @@ add_executable(mydock WIN32
 
 target_link_libraries(mydock PRIVATE
   mydock_common
-  d2d1 dwrite d3d11 dxgi dcomp
+  d2d1 dwrite d3d11 dxgi dcomp dwmapi
   windowscodecs shlwapi shcore
   user32 gdi32 ole32 shell32 uuid advapi32)
 

@@ -1,9 +1,15 @@
 #pragma once
 #include <windows.h>
 
+#include <cmath>
 #include <string>
 #include <unordered_set>
 #include <vector>
+
+#include <atomic>
+#include <memory>
+#include <thread>
+#include <unordered_map>
 
 #include "Config.h"
 #include "DropTarget.h"
@@ -45,6 +51,8 @@ public:
     HWND Hwnd() const { return hwnd_; }
 
     // IDropSink
+    void OnDragFiles(int count) override;
+    void OnDragMove(POINT screen) override;
     void OnDragEnter() override;
     void OnDragLeave() override;
     void OnDrop(std::vector<std::wstring>&& paths) override;
@@ -70,9 +78,30 @@ private:
     bool PointInPill(POINT clientPt) const;
 
     // state machine
-    bool DockMode() const { return !shelf_.Empty() || dragActive_; }  // hard priority override
-    bool ActiveIsDock() const;   // dock override, or the dock slide is the current slide
-    bool InputDockReady() const; // dock visible, fully open and settled: buttons may be hit
+    // The clipboard slide: [Clipboard] [Split] [Shelf] views, left of Music.
+    int ClipSlide() const;       // index of the clipboard slide, -1 when absent
+    int HomeSlide() const;       // the slide the notch opens on (first one that is not the clipboard)
+    bool OnClipSlide() const { return ClipSlide() >= 0 && slideIndex_ == ClipSlide(); }
+    void GoTo(int slide, int view);
+    void Navigate(int step);     // +1 = towards the right (Music), -1 = towards the left
+    int TilesVisible() const;    // shelf tiles that fit at the target view
+    float ShelfMaxPx(int view) const;  // furthest the shelf can scroll at that view, DIPs
+    bool StepScroll(float dt);
+    bool ScrollBusy() const { return scrollSnapPending_ || std::fabs(shelfPosT_ - shelfPos_) > 0.3f; }
+    bool BannerWanted() const;
+    bool BannerClickable() const;   // the widened pill can be clicked to open the source app
+    bool ChipWanted() const;
+    bool ChipHit(int x, int y) const;
+    bool IsTouchpad(int delta) const;
+    void SyncBanner();           // widens / narrows the idle pill when the preview should show / go
+    int NavIconAt(int x, int y) const;  // slide index of the nav icon under the cursor, or -1
+    float HintAlpha() const;
+    bool HintBusy() const;
+    void ShowHint();
+    void PumpMain();             // frame pump thread: wakes the UI once per display refresh while animating
+    void EnsurePump();
+    void StopPump();
+    bool InputDockReady() const; // clipboard slide visible, fully open and settled: buttons may be hit
     void Expand();
     void Collapse();
     void Retarget();
@@ -113,6 +142,15 @@ private:
     float BellSwing() const;
     bool NotifBusy() const;
     bool StepNotif(float dt);
+    void AddNotification(const std::wstring& app, const std::wstring& title, const std::wstring& target);
+    void ActivateNotif(size_t index);   // opens the source app, marks that one read
+    int NotifRowAt(int x, int y) const; // index into notifs_ of the row under the cursor, or -1
+    float BannerAlpha() const;
+    void OpenNotifList();
+    void CloseNotifList();   // marks everything read
+    bool BellHit(int x, int y) const;
+    bool ClearHit(int x, int y) const;
+    float NotifMaxScroll() const;
 
     // File Dock actions
     void StartDragOut(int itemIndex);
@@ -143,9 +181,29 @@ private:
     RECT monRc_{};
     RECT rgn_{-1, -1, -1, -1};  // last window region applied (pill rect, client px)
 
-    Spring sw_, sh_, sop_, sslide_;
+    Spring sw_, sh_, sop_, sslide_, sview_, sext_;  // sext_: extra idle width while a notification preview shows  // sview_: 0 clipboard, 1 split, 2 shelf
+
+    // drop box look: cursor, file count, eased "hot" value, ripples and landing tiles
+    struct DropRipple { float x, y; LARGE_INTEGER t0; };
+    struct TileLand { uint32_t id; Spring sp; };
+    int dragCount_ = 0;
+    float dragCx_ = -1.f, dragCy_ = -1.f;  // pill-local DIPs, -1 = unknown
+    float dragAnim_ = 0.f;
+    std::vector<DropRipple> ripples_;
+    std::vector<TileLand> lands_;
+    bool StepDrop(float dt);
+    bool DropBusy() const;
+    static float NowSec();
 
     // notifications
+    struct AppIconRef { uint32_t key; std::shared_ptr<const std::vector<uint32_t>> px; };
+    std::unordered_map<std::wstring, AppIconRef> appIcons_;  // by target
+    uint32_t nextIconKey_ = 1;
+    std::vector<NotifLine> notifs_;   // oldest first
+    bool notifOpen_ = false;
+    float notifOpenAnim_ = 0.f;
+    float notifScroll_ = 0.f;         // rows
+    float notifScrollT_ = 0.f;
     int unread_ = 0;
     bool notifHist_ = false;    // the list has items (unread or read)
     bool userDnd_ = false;      // Do Not Disturb toggled by the user
@@ -174,8 +232,31 @@ private:
     int wheelAccum_ = 0;
 
     // File Dock UI state
-    int dockTab_ = 0;          // 0 = Files, 1 = Clipboard
-    int shelfScroll_ = 0;      // first visible tile
+    int view_ = 0;             // target view on the clipboard slide: 0 clipboard, 1 split, 2 shelf
+    bool shelfPriority_ = false;  // files were just staged: the notch opens on the shelf until the user swipes out
+    int dragFromSlide_ = -1;   // slide to return to when a drag leaves without dropping
+    float shelfPos_ = 0.f;     // shelf scroll offset, DIPs (smooth, not tile by tile)
+    float shelfPosT_ = 0.f;
+    // touchpad gesture state: one swipe = one step (the rest of it and its inertia tail are swallowed)
+    float gTail_ = -1.f, gT0_ = 0.f, gAccum_ = 0.f, gSpeed_ = 0.f, mouseStepT_ = -1.f, lastStepT_ = -1.f;
+    int gMode_ = 0;            // 0 undecided, 2 stepped (swallow the rest of the swipe)
+    float scrollInputT_ = -1.f;   // last time the shelf scroll was driven by the user
+    bool scrollSnapPending_ = false;  // after the glide the shelf eases onto the nearest tile edge
+    bool bannerWide_ = false;
+    bool hoverDeferred_ = false;
+    float chipA_ = 0.f, chipT0_ = -10.f;   // the logo chip beside the bell while the notch is open
+    bool chipHover_ = false;
+    float gSign_ = 0.f;
+    float gEma_ = 0.f;                      // recent swipe magnitude, to tell a fresh push from the fading tail
+    float hintT0_ = -10.f;
+    bool hoverHint_ = false;
+    // frame pump + FPS readout
+    std::thread pump_;
+    HANDLE pumpWake_ = nullptr;
+    std::atomic<bool> pumpRun_{false}, pumpQuit_{false}, framePending_{false};
+    bool showFps_ = false;
+    float fps_ = 0.f;
+    mutable std::wstring dbgText_;
     DockBtn hoverBtn_ = DockBtn::None;
     int hoverTile_ = -1;
     bool hoverClose_ = false;

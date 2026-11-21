@@ -239,7 +239,7 @@ Config::Config() {
     mediaExes = {L"vlc.exe", L"mpv.exe", L"wmplayer.exe", L"potplayermini64.exe",
                  L"potplayermini.exe", L"mpc-hc64.exe", L"mpc-hc.exe", L"mpc-be64.exe",
                  L"video.ui.exe", L"spotify.exe"};
-    slides = {{L"music", true}, {L"controls", true}, {L"launcher", true}, {L"clock", true}};
+    slides = {{L"clipboard", true}, {L"music", true}, {L"controls", true}, {L"launcher", true}, {L"clock", true}};
 }
 
 std::vector<std::wstring> Config::EnabledSlides() const {
@@ -313,7 +313,10 @@ bool Config::Load() {
             bool dup = std::any_of(out.begin(), out.end(), [&](auto& x) { return x.id == se.id; });
             if (!dup) out.push_back(std::move(se));
         }
-        // Any slide missing from the file is appended so new slides appear after upgrades.
+        // The clipboard slide lives left of everything else; older config files get it inserted at the front.
+        if (std::none_of(out.begin(), out.end(), [&](auto& x) { return x.id == L"clipboard"; }))
+            out.insert(out.begin(), SlideEntry{L"clipboard", true});
+        // Any other slide missing from the file is appended so new slides appear after upgrades.
         for (auto& d : c.slides)
             if (std::none_of(out.begin(), out.end(), [&](auto& x) { return x.id == d.id; }))
                 out.push_back(d);

@@ -8,7 +8,7 @@ Each phase = one branch = one pull request. Merge only when it builds and passes
 | 2 | `phase-2-file-dock` | File Dock: hard priority override, tiles + icons, drag-out, zip with rename, auto-clean, screen snip, clipboard ring | Done, tested (3.4 MB idle) |
 | 2.1 | `feature/dock-selection`, `feature/multi-drop` | Marquee multi-select, zip selected, dock only with files (merged); 3 drops per file | Done |
 | 2.2a | `feature/animation-engine` | Frame clock, pill morph, springs, black/glass look, drop ripple, motion lab | Next |
-| 2.2 | `feature/clipboard-slide` (several PRs) | Clipboard + Shelf slide, images, pin, click-to-paste, Snip, nav icons, right-click menus | Planned |
+| 2.2 | `feature/clipboard-slide` (several PRs) | PR 1 (structure): clipboard slide, split view, shelf priority, idle badge. Then fading previews, Select, drag thumbnail, images, pin, click-to-paste, right-click menus | PR 1 built |
 | 2.3 | `feature/pill-states` | Idle time, fullscreen mini pill, hide / DND, tray icon, banner queue | Planned |
 | 3 | `phase-3-media-audio` | MediaLyrics (GSMTC / Spotify, album art 64x64, equalizer, click-to-redirect, LRCLIB lyrics) + AudioControl (mic mute, live mic dot, output switcher, volume) | Not started |
 | 4 | `phase-4-launcher-clock` | QuickLauncher (Alt+Space) + ClockNotify (timer, stopwatch, pomodoro, Windows / Phone Link notifications) | Not started |
