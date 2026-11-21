@@ -21,6 +21,8 @@ enum class IconKind {
     Bell,
     Copy,
     Clear,
+    TrayBox,
+    ArrowDown,
     Count
 };
 

@@ -8,6 +8,7 @@
 #include <dxgi1_2.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -19,7 +20,7 @@
 
 namespace mydock {
 
-enum class DockBtn { None = -1, TabFiles, TabClip, Zip, Snip, Clear };
+enum class DockBtn { None = -1, Zip, Snip, Clear };
 
 // All geometry below is in DIPs. Pill-local coordinates have their origin at the pill's
 // top-left; the pill is horizontally centred inside the (fixed size) window.
@@ -33,24 +34,42 @@ inline constexpr float kExpH = 172.f;
 inline constexpr int kTiles = 5;        // visible file tiles
 inline constexpr int kIconDip = 32;
 
-inline D2D1_RECT_F TabFilesRect() { return {16.f, 10.f, 96.f, 32.f}; }
-inline D2D1_RECT_F TabClipRect() { return {100.f, 10.f, 180.f, 32.f}; }
-inline D2D1_RECT_F ClearBtn(float w) { return {w - 16.f - 52.f, 10.f, w - 16.f, 32.f}; }
-inline D2D1_RECT_F SnipBtn(float w) { D2D1_RECT_F c = ClearBtn(w); return {c.left - 6.f - 48.f, 10.f, c.left - 6.f, 32.f}; }
-inline D2D1_RECT_F ZipBtn(float w) { D2D1_RECT_F s = SnipBtn(w); return {s.left - 6.f - 44.f, 10.f, s.left - 6.f, 32.f}; }
-inline D2D1_RECT_F Tile(int slot) { float x = 16.f + slot * 79.f; return {x, 40.f, x + 72.f, 128.f}; }
-inline D2D1_RECT_F TileClose(int slot) { D2D1_RECT_F t = Tile(slot); return {t.right - 20.f, t.top + 2.f, t.right - 2.f, t.top + 20.f}; }
-inline D2D1_RECT_F ClipRow(float w, int i) { float y = 40.f + i * 24.f; return {16.f, y, w - 16.f, y + 22.f}; }
-inline D2D1_RECT_F BottomBar(float w) { return {16.f, 133.f, w - 16.f, 157.f}; }
+// Header buttons sit left of the bell (top-right corner of every slide).
+inline D2D1_RECT_F ClearBtn(float w) { const float r = w - 52.f; return {r - 24.f, 10.f, r, 32.f}; }
+inline D2D1_RECT_F SnipBtn(float w) { D2D1_RECT_F c = ClearBtn(w); return {c.left - 4.f - 24.f, 10.f, c.left - 4.f, 32.f}; }
+inline D2D1_RECT_F ZipBtn(float w) { D2D1_RECT_F s = SnipBtn(w); return {s.left - 4.f - 24.f, 10.f, s.left - 4.f, 32.f}; }
+
+// The clipboard slide holds two halves that trade width: view 0 = clipboard only, 1 = split, 2 = shelf only.
+struct DeckRegions {
+    float split;       // x of the divider between the halves
+    float cx0, cx1;    // clipboard content span
+    float sx0, sx1;    // shelf content span (empty when sx0 >= sx1)
+};
+inline DeckRegions Deck(float w, float view) {
+    const float f = view <= 1.f ? 1.f - 0.5f * view : 0.5f * (2.f - view);  // clipboard share of the width
+    const float split = w * f;
+    return {split, 16.f, split - 8.f - 8.f * f, split + 8.f + 8.f * (1.f - f), w - 16.f};
+}
+inline int TilesFit(float sx0, float sx1) { return std::max(1, (int)((sx1 - sx0 + 7.f) / 79.f)); }
+inline D2D1_RECT_F TileIn(float sx0, int slot) { float x = sx0 + slot * 79.f; return {x, 40.f, x + 72.f, 128.f}; }
+inline D2D1_RECT_F TileCloseIn(float sx0, int slot) { D2D1_RECT_F t = TileIn(sx0, slot); return {t.right - 20.f, t.top + 2.f, t.right - 2.f, t.top + 20.f}; }
+inline D2D1_RECT_F ClipRowIn(float cx0, float cx1, int i) { float y = 40.f + i * 24.f; return {cx0, y, cx1, y + 22.f}; }
+inline D2D1_RECT_F BottomBarIn(float sx0, float sx1) { return {sx0, 133.f, sx1, 157.f}; }
 inline bool Contains(const D2D1_RECT_F& r, float x, float y) {
     return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
 }
 }  // namespace layout
 
+struct RippleDraw {  // a drop ripple: pill-local DIP origin and age in seconds
+    float x = 0.f, y = 0.f, age = 0.f;
+};
+
 struct DockScene {
     const std::vector<ShelfItem>* items = nullptr;
-    int scroll = 0;                 // first visible tile
-    int tab = 0;                    // 0 = Files, 1 = Clipboard
+    float chipShift = 0.f;          // header buttons slide left to make room for the notification chip
+    float hintA = 1.f;              // the how-to hint under the shelf: shows briefly, then on hover
+    float scrollPx = 0.f;           // shelf scroll offset in DIPs (smooth)
+    float view = 0.f;               // 0 = clipboard, 1 = split, 2 = shelf (animated)
     const std::vector<std::wstring>* clips = nullptr;
     DockBtn hoverBtn = DockBtn::None;
     int hoverTile = -1;             // absolute item index
@@ -69,6 +88,22 @@ struct DockScene {
     const std::wstring* editText = nullptr;
     int editCaret = 0;
     bool editSelAll = false;
+    // drop box look
+    int dragCount = 0;              // files in the drag that is hovering (0 = unknown)
+    float dragAnim = 0.f;           // 0..1, eases in while a file drag is over the pill
+    float cursorX = -1.f, cursorY = -1.f;  // pill-local DIPs, -1 = unknown
+    float timeSec = 0.f;            // drives the marching dashes
+    std::vector<RippleDraw> ripples;
+    std::vector<std::pair<uint32_t, float>> lands;  // item id -> landing scale (0.55 -> 1 with a settle)
+};
+
+// One line of the notification list (the real Windows source arrives in Phase 4).
+struct NotifLine {
+    std::wstring app, title;
+    std::wstring target;     // exe path or shell:AppsFolder URI of the source app (click opens it)
+    bool read = false;
+    uint32_t iconKey = 0;    // 0 = no icon
+    std::shared_ptr<const std::vector<uint32_t>> icon;  // 32x32 premultiplied BGRA
 };
 
 struct Scene {
@@ -77,7 +112,11 @@ struct Scene {
     float slidePos = 0.f;       // fractional index into slideTitles (scroll animation)
     const std::vector<std::wstring>* slideTitles = nullptr;
     const std::vector<std::wstring>* slideIds = nullptr;
-    bool dockOverride = false;  // File Dock hard priority override: dock only, no slides
+    const std::wstring* debugText = nullptr;  // FPS / gesture readout (right-click > Show FPS)
+    const NotifLine* logo = nullptr;  // newest unread notification's app logo: idle preview, then the chip beside the bell
+    float logoA = 0.f, logoShrink = 0.f;
+    float idleExt = 0.f;        // extra idle width (both sides together) while a notification preview shows
+    int shelfCount = 0;         // files staged on the shelf (idle pill shows a tray + count)
     bool dragHot = false;       // a file drag is over the pill / edge strip
     DockScene dock;
     MicState mic = MicState::None;
@@ -88,6 +127,9 @@ struct Scene {
     bool dnd = false;           // Do Not Disturb: orange ball instead of the corner glow
     float glow = 0.f;           // corner glow strength 0..~0.35
     float bellRot = 0.f;        // bell swing, radians
+    float notifOpen = 0.f;      // 0..1: the notification list is sliding over the slides
+    const std::vector<NotifLine>* notifs = nullptr;
+    float notifScroll = 0.f;    // first visible row (fractional)
 };
 
 class Renderer {
@@ -109,9 +151,12 @@ private:
     void DrawIcon(IconKind kind, float cx, float cy, float size, D2D1_COLOR_F color, float strokeScale = 1.f,
                   float rot = 0.f, float ox = 12.f, float oy = 12.f);  // rot: radians about (ox, oy) in 24-grid units
     bool EnsureGlow();
+    bool EnsureSpot();
+    ID2D1StrokeStyle* DashStyle(float timeSec);
     void Text(const wchar_t* t, UINT32 n, IDWriteTextFormat* f, const D2D1_RECT_F& r, D2D1_COLOR_F c);
     IDWriteTextFormat* MakeFormat(float size, DWRITE_FONT_WEIGHT w, DWRITE_TEXT_ALIGNMENT a, bool ellipsis);
     ID2D1Bitmap1* Icon(const ShelfItem& it);
+    void DrawAppIcon(const NotifLine& n, float cx, float cy, float size, float alpha);
     void PruneIcons(const std::vector<ShelfItem>& items);
 
     template <class T> using Ptr = Microsoft::WRL::ComPtr<T>;
@@ -133,8 +178,11 @@ private:
     Ptr<ID2D1Bitmap1> noise_;
     Ptr<ID2D1BitmapBrush1> noiseBrush_;
     Ptr<ID2D1RadialGradientBrush> glowBrush_;  // warm orange, centre -> clear
+    Ptr<ID2D1RadialGradientBrush> spotBrush_;  // white light that follows the cursor over the drop box
+    Ptr<ID2D1StrokeStyle> dashStyle_[20];      // marching dashes, one style per offset step
     Ptr<IDWriteTextFormat> fLabel_, fTitle_, fSmall_, fRow_, fHdr_, fBtn_, fTile_;
     std::unordered_map<uint32_t, IconEntry> icons_;
+    std::unordered_map<uint32_t, Ptr<ID2D1Bitmap1>> appIcons_;  // notification app logos by key
     Ptr<ID2D1PathGeometry> iconGeo_[kIconKinds];  // built on first use
     Ptr<ID2D1StrokeStyle> iconStroke_;
 
