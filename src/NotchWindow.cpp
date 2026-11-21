@@ -1,13 +1,16 @@
 #include "NotchWindow.h"
 
 #include "AppLaunch.h"
+#include "PopupMenu.h"
 
 #include <dwmapi.h>
+#include <shellapi.h>
 #include <shellscalingapi.h>
 #include <windowsx.h>
 
 #include <algorithm>
 #include <cmath>
+#include <memory>
 
 #include "Util.h"
 
@@ -19,17 +22,21 @@ constexpr wchar_t kClass[] = L"MyDockNotchWindow";
 constexpr UINT_PTR IDT_ANIM = 1;  // unused since the frame pump; kept so old message routes still compile
 constexpr UINT WM_FRAME = WM_APP + 1;
 constexpr float kSwipeMin = 100.f;      // wheel units of travel before a touchpad swipe counts
-constexpr float kStickySplit = 1.8f;   // leaving the Split takes this many times the normal swipe travel
 constexpr float kStepCooldown = 0.08f; // seconds after a step before the next swipe counts
 constexpr float kPreviewSec = 3.0f;    // how long the idle notification preview stays
 constexpr float kChipSec = 3.0f;       // how long the logo chip stays beside the bell (longer while hovered)
 constexpr UINT_PTR IDT_CHIP = 6;
+constexpr UINT_PTR IDT_CLOCK = 7;  // fires once per minute, on the minute
+constexpr UINT_PTR IDT_DND = 8;    // ends a timed Do Not Disturb
+constexpr UINT WM_TRAY = WM_APP + 20;
+constexpr float kRollSec = 0.38f;
 constexpr float kBannerExt = 34.f;     // DIPs the idle pill grows on each side for a notification preview
 constexpr UINT_PTR IDT_HINT = 5;
 constexpr float kPadPx = 0.66f;        // DIPs of shelf scroll per wheel unit (79 DIP tile per 120)
 constexpr UINT_PTR IDT_HOVER_IN = 2;
 constexpr UINT_PTR IDT_HOVER_OUT = 3;
 constexpr UINT_PTR IDT_FLASH = 4;
+constexpr int kHotkeyClipboard = 1;  // RegisterHotKey id: opens the clipboard slide
 constexpr UINT kCollapseDebounceMs = 300;
 constexpr float kPullMax = 40.f;        // rubber-band asymptote (DIP)
 constexpr float kPullTrigger = 16.f;    // pull distance that opens the dock on release
@@ -38,7 +45,7 @@ float Rubber(float dy) { return kPullMax * (1.f - std::exp(-dy / kPullMax)); }
 
 std::wstring TitleFor(const std::wstring& id) {
     if (id == L"music") return L"Now Playing";
-    if (id == L"clipboard") return L"Clipboard & Shelf";
+    if (id == L"clipboard") return L"Files";  // the slide id stays "clipboard" so existing configs keep working
     if (id == L"controls") return L"Control Center";
     if (id == L"launcher") return L"Quick Launcher";
     if (id == L"clock") return L"Clock & Timer";
@@ -83,17 +90,26 @@ bool NotchWindow::Create(HINSTANCE hi, const Config& cfg) {
                             kClass, L"mydock", WS_POPUP, 0, 0, 16, 16, nullptr, nullptr, hi, this);
     if (!hwnd_) return false;
 
-    sw_.k = sh_.k = 420.f;
-    sw_.z = sh_.z = 0.78f;
+    // Motion Lab numbers (docs/MOTION.md): z = c / (2 sqrt(k))
+    sw_.k = sh_.k = 520.f;  // collapse; Retarget() switches to the expand numbers while the notch opens
+    sw_.z = sh_.z = 1.009f;
     sop_.k = 260.f; sop_.z = 1.f;
-    sslide_.k = 300.f; sslide_.z = 0.9f;
-    sview_.k = 300.f; sview_.z = 0.9f;
-    sext_.k = 420.f; sext_.z = 0.78f;
+    sslide_.k = 370.f; sslide_.z = 0.988f;
+    sview_.k = 370.f; sview_.z = 0.988f;
+    sview_.x = sview_.t = 2.f;
+    sext_.k = 520.f; sext_.z = 1.009f;
     sw_.x = sw_.t = IdleWidth();
     sh_.x = sh_.t = kIdleH;
     sop_.x = sop_.t = 1.f;
 
     shelf_.Init(hwnd_, [this](bool added) { OnShelfChanged(added); });
+    shelf_.SetExcludeExes(cfg_.clipExcludeExes);
+    ApplyHotkey();
+    if (cfg_.trayIcon) AddTray(); else RemoveTray();
+    UpdateClock(false);
+    taskbarMsg_ = RegisterWindowMessageW(L"TaskbarCreated");
+    AddTray();
+    UpdateClock(false);
     Reposition();
     RegisterDropWindow(hwnd_, this);
     strip_.Create(hi, this, [this](StripEvent e) { OnStripEvent(e); });
@@ -111,6 +127,11 @@ void NotchWindow::Destroy() {
     KillTimer(hwnd_, IDT_HOVER_IN);
     KillTimer(hwnd_, IDT_HOVER_OUT);
     if (editMode_) EndEdit(false);
+    if (hotkeyOn_) UnregisterHotKey(hwnd_, kHotkeyClipboard);
+    hotkeyOn_ = false;
+    RemoveTray();
+    KillTimer(hwnd_, IDT_CLOCK);
+    KillTimer(hwnd_, IDT_DND);
     shelf_.Shutdown();  // deletes temp zips / snips
     strip_.Destroy();
     RevokeDropWindow(hwnd_);
@@ -124,6 +145,8 @@ void NotchWindow::ApplyConfig(const Config& cfg) {
     cfg_ = cfg;
     RebuildSlides();
     if (!hwnd_) return;
+    shelf_.SetExcludeExes(cfg_.clipExcludeExes);
+    ApplyHotkey();
     Reposition();
     if (!cfg_.expandOnHover && hoverArmed_) {
         KillTimer(hwnd_, IDT_HOVER_IN);
@@ -229,6 +252,7 @@ void NotchWindow::Expand() {
         SetTimer(hwnd_, IDT_CHIP, (UINT)(kChipSec * 1000) + 60, nullptr);
     }
     expanded_ = true;
+    expandT0_ = NowSec();  // the content appears 90 ms after the pill starts to grow
     KillTimer(hwnd_, IDT_HOVER_OUT);
     KillTimer(hwnd_, IDT_HOVER_IN);
     hoverArmed_ = false;
@@ -237,11 +261,10 @@ void NotchWindow::Expand() {
     const int clip = ClipSlide();
     if (clip >= 0 && (dragActive_ || (shelfPriority_ && !shelf_.Empty()))) {
         slideIndex_ = clip;
-        view_ = 2;
     } else {
         slideIndex_ = HomeSlide();
-        view_ = shelf_.Empty() ? 0 : 1;  // coming back to the clipboard later shows the split
     }
+    view_ = 2;  // the shelf slide is just the shelf; the clipboard is a panel on top of it
     sslide_.x = sslide_.t = (float)slideIndex_;
     sview_.x = sview_.t = (float)view_;
     wheelAccum_ = 0;
@@ -252,6 +275,7 @@ void NotchWindow::Expand() {
 void NotchWindow::Collapse() {
     if (!expanded_) return;
     CloseNotifList();
+    clipOpen_ = false;
     expanded_ = false;
     pull_ = 0.f;
     ClearHover();
@@ -283,6 +307,9 @@ void NotchWindow::Retarget() {
         th += pull_;
         tw += pull_ * 0.6f;
     }
+    // expand: k 510, c 55 (z 1.218, no bounce); collapse: k 520, c 46 (z 1.009)
+    sw_.k = sh_.k = expanded_ ? 510.f : 520.f;
+    sw_.z = sh_.z = expanded_ ? 1.218f : 1.009f;
     sw_.t = tw;
     sh_.t = th;
     sop_.t = TargetOpacity();
@@ -317,7 +344,7 @@ void NotchWindow::UpdateStrip() {
 void NotchWindow::ApplyGuard(const GuardState& gs) {
     guard_ = gs;
     if (!hwnd_) return;
-    const bool nowDormant = gs.mode == ContextMode::Dormant;
+    const bool nowDormant = gs.mode == ContextMode::Dormant || userHidden_;
     if (nowDormant && !dormant_) EnterDormant();
     else if (!nowDormant && dormant_) ExitDormant();
 
@@ -338,6 +365,7 @@ void NotchWindow::EnterDormant() {
     KillTimer(hwnd_, IDT_ANIM);
     KillTimer(hwnd_, IDT_HOVER_IN);
     KillTimer(hwnd_, IDT_HOVER_OUT);
+    KillTimer(hwnd_, IDT_CLOCK);
     animating_ = false;
     hoverArmed_ = false;
     expanded_ = dragActive_ = pressing_ = false;
@@ -350,10 +378,12 @@ void NotchWindow::EnterDormant() {
     sh_.x = sh_.t = kIdleH;
     sop_.x = sop_.t = 0.f;
     sslide_.x = sslide_.t = 0.f;
-    sview_.x = sview_.t = 0.f;
+    sview_.x = sview_.t = 2.f;
     sext_.x = sext_.t = 0.f;
     bannerWide_ = false;
-    view_ = 0;
+    view_ = 2;
+    clipOpen_ = false;
+    clipOpenAnim_ = 0.f;
     ShowWindow(hwnd_, SW_HIDE);
     strip_.Show(false);   // no 1px hit target: in-game mouse flicks can never trigger mydock
     rend_.Release();      // drop the D3D/D2D/DComp objects entirely while dormant
@@ -362,6 +392,7 @@ void NotchWindow::EnterDormant() {
 
 void NotchWindow::ExitDormant() {
     dormant_ = false;
+    UpdateClock(false);
     Reposition();
     ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
 }
@@ -407,6 +438,7 @@ void NotchWindow::OnDragMove(POINT screen) {
 void NotchWindow::OnDragEnter() {
     if (!AcceptsDrop()) return;
     dragFromSlide_ = expanded_ && !OnClipSlide() ? slideIndex_ : -1;
+    CloseClipPanel();
     dragActive_ = true;  // the notch shows the drop box (clipboard slide, shelf view) while the file hovers
     KillTimer(hwnd_, IDT_HOVER_OUT);
     UpdateClickThrough();
@@ -488,7 +520,21 @@ bool NotchWindow::StepScroll(float dt) {
         shelfPos_ += (shelfPosT_ - shelfPos_) * (1.f - std::exp(-dt / 0.05f));
         if (std::fabs(shelfPosT_ - shelfPos_) < 0.3f) shelfPos_ = shelfPosT_;
     }
-    return shelfPos_ != shelfPosT_ || scrollSnapPending_;
+    if (clipPos_ != clipPosT_) {
+        clipPos_ += (clipPosT_ - clipPos_) * (1.f - std::exp(-dt / 0.06f));
+        if (std::fabs(clipPosT_ - clipPos_) < 0.3f) clipPos_ = clipPosT_;
+    }
+    return shelfPos_ != shelfPosT_ || scrollSnapPending_ || clipPos_ != clipPosT_;
+}
+
+float NotchWindow::ClipMaxPx() const {
+    return std::max(0.f, ClipContentH(shelf_.Clips()) - (kClipBottom - kClipTop));
+}
+
+void NotchWindow::ClampClip() {
+    const float mx = ClipMaxPx();
+    clipPosT_ = std::clamp(clipPosT_, 0.f, mx);
+    clipPos_ = std::clamp(clipPos_, 0.f, std::max(mx, clipPosT_));
 }
 
 int NotchWindow::TilesVisible() const {
@@ -499,11 +545,12 @@ int NotchWindow::TilesVisible() const {
 void NotchWindow::GoTo(int slide, int view) {
     const int n = (int)slideIds_.size();
     if (n == 0) return;
-    if (view >= 1 && view_ < 1) ShowHint();
-    // leaving the shelf (to Split, or to another slide) hands the notch back to Music on its next opening
-    if ((view_ == 2 && view < 2) || (slideIndex_ == ClipSlide() && slide != slideIndex_)) shelfPriority_ = false;
+    (void)view;  // no more views: the shelf slide is always the shelf
+    // leaving the shelf slide hands the notch back to Music on its next opening
+    if (slideIndex_ == ClipSlide() && slide != slideIndex_) shelfPriority_ = false;
+    if (slide != slideIndex_) CloseClipPanel();
     slideIndex_ = std::clamp(slide, 0, n - 1);
-    view_ = std::clamp(view, 0, 2);
+    view_ = 2;
     wheelAccum_ = 0;
     ClearHover();
     ClampScroll();
@@ -512,25 +559,7 @@ void NotchWindow::GoTo(int slide, int view) {
 
 void NotchWindow::Navigate(int step) {
     if (!step) return;
-    const int clip = ClipSlide(), n = (int)slideIds_.size();
-    const int dir = step > 0 ? 1 : -1;
-    const bool files = !shelf_.Empty() || dragActive_;
-    if (OnClipSlide()) {
-        if (dir > 0) {
-            if (files) {
-                if (view_ < 2) GoTo(slideIndex_, view_ + 1);  // Clipboard -> Split -> Shelf
-                else if (slideIndex_ < n - 1) GoTo(slideIndex_ + 1, 0);  // out of the Shelf: needs the heavy swipe (see OnWheel)
-            } else if (slideIndex_ < n - 1) {
-                GoTo(slideIndex_ + 1, view_);
-            }
-        } else if (view_ > 0) {
-            GoTo(slideIndex_, view_ - 1);
-        }
-    } else if (dir < 0 && clip >= 0 && slideIndex_ - 1 == clip) {
-        GoTo(clip, files ? 1 : 0);  // back to the clipboard: files show the split
-    } else {
-        GoTo(slideIndex_ + dir, view_);
-    }
+    GoTo(slideIndex_ + (step > 0 ? 1 : -1), 2);  // one slide per step, no sub-views any more
 }
 
 bool NotchWindow::InputDockReady() const {
@@ -589,11 +618,12 @@ void NotchWindow::OnMouseMove(int x, int y, WPARAM keys) {
 }
 
 bool NotchWindow::ClearHover() {
-    const bool changed = hoverBtn_ != DockBtn::None || hoverTile_ != -1 || hoverClose_ || hoverClip_ != -1;
+    const bool changed = hoverBtn_ != DockBtn::None || hoverTile_ != -1 || hoverClose_ || hoverClip_ != -1 || hoverClipPin_;
     hoverBtn_ = DockBtn::None;
     hoverTile_ = -1;
     hoverClose_ = false;
     hoverClip_ = -1;
+    hoverClipPin_ = false;
     return changed;
 }
 
@@ -604,12 +634,29 @@ NotchWindow::DockHit NotchWindow::HitDock(int x, int y) const {
     const float wb = w - 26.f * (expanded_ ? chipA_ : 0.f);  // header buttons make room for the chip
     float xl, yl;
     ToPillLocal(x, y, xl, yl);
-    const DeckRegions R = Deck(w, sview_.x);
+    const bool panel = clipOpen_;
+    const DeckRegions R = Deck(w, panel ? 0.f : sview_.x);
 
+    if (Contains(ClipIconBtn(), xl, yl)) { h.btn = DockBtn::Clip; return h; }
     if (Contains(ClearBtn(wb), xl, yl)) { h.btn = DockBtn::Clear; return h; }
+    if (panel) {  // the clipboard panel: pause button + rows
+        if (PauseVisible(R) && Contains(PauseBtn(kHdrX), xl, yl)) { h.btn = DockBtn::Pause; return h; }
+        const auto& clips = shelf_.Clips();
+        if (yl >= kClipTop && yl < kClipBottom) {
+            for (size_t i = 0; i < clips.size(); ++i) {
+                const D2D1_RECT_F r = ClipRowIn(R.cx0, R.cx1, clips, i, clipPos_);
+                if (!Contains(r, xl, yl)) continue;
+                h.clip = (int)i;
+                h.clipPin = Contains(ClipPinIn(r), xl, yl);
+                return h;
+            }
+        }
+        return h;
+    }
+    if (!shelf_.Empty() && Contains(SelectBtn(wb), xl, yl)) { h.btn = DockBtn::Select; return h; }
     if (Contains(SnipBtn(wb), xl, yl)) { h.btn = DockBtn::Snip; return h; }
     if (Contains(ZipBtn(wb), xl, yl)) { h.btn = DockBtn::Zip; return h; }
-    if (view_ >= 1 && xl >= R.split) {  // shelf half
+    if (xl >= R.split) {  // shelf
         const auto& items = shelf_.Items();
         const int fit = TilesFit(R.sx0, R.sx1);
         const float frac = std::fmod(std::max(0.f, shelfPos_), 79.f);
@@ -618,15 +665,11 @@ NotchWindow::DockHit NotchWindow::HitDock(int x, int y) const {
             for (int slot = 0; slot <= fit; ++slot) {
                 const int idx = first + slot;
                 if (idx >= (int)items.size()) break;
-                if (Contains(TileCloseIn(R.sx0 - frac, slot), xl, yl)) { h.tile = idx; h.close = true; return h; }
+                if (!selectMode_ && Contains(TileCloseIn(R.sx0 - frac, slot), xl, yl)) { h.tile = idx; h.close = true; return h; }
                 if (Contains(TileIn(R.sx0 - frac, slot), xl, yl)) { h.tile = idx; return h; }
             }
         }
         if (!items.empty() && Contains(D2D1_RECT_F{R.sx0, 40.f, R.sx1, 124.f}, xl, yl)) h.area = true;
-    } else if (view_ <= 1 && xl < R.split) {  // clipboard half
-        const int n = (int)std::min(shelf_.Clips().size(), FileShelf::kClipSlots);
-        for (int i = 0; i < n; ++i)
-            if (Contains(ClipRowIn(R.cx0, R.cx1, i), xl, yl)) { h.clip = i; return h; }
     }
     return h;
 }
@@ -683,11 +726,12 @@ void NotchWindow::UpdateHover(int x, int y) {
     if (chipOn != chipHover_) { chipHover_ = chipOn; StartAnim(); }
     const bool hintChanged = hh != hoverHint_;
     hoverHint_ = hh;
-    const bool changed = hintChanged || h.btn != hoverBtn_ || h.tile != hoverTile_ || h.close != hoverClose_ || h.clip != hoverClip_;
+    const bool changed = hintChanged || h.btn != hoverBtn_ || h.tile != hoverTile_ || h.close != hoverClose_ || h.clip != hoverClip_ || h.clipPin != hoverClipPin_;
     hoverBtn_ = h.btn;
     hoverTile_ = h.tile;
     hoverClose_ = h.close;
     hoverClip_ = h.clip;
+    hoverClipPin_ = h.clipPin;
     if (changed) Invalidate();
 }
 
@@ -699,6 +743,7 @@ void NotchWindow::ClampScroll() {
 
 void NotchWindow::AfterRemove() {
     PruneSelection();
+    if (shelf_.Empty()) selectMode_ = false;
     ClampScroll();
     Retarget();
     ClearHover();
@@ -727,8 +772,7 @@ void NotchWindow::OnLButtonDown(int x, int y) {
     if (!notifOpen_) {
         const int nav = NavIconAt(x, y);
         if (nav >= 0 && nav != slideIndex_) {
-            if (nav == ClipSlide()) GoTo(nav, shelf_.Empty() ? 0 : 1);
-            else GoTo(nav, view_);
+            GoTo(nav, 2);
             return;
         }
     }
@@ -749,7 +793,8 @@ void NotchWindow::OnLButtonDown(int x, int y) {
             AfterRemove();
         } else {
             const uint32_t id = shelf_.Items()[(size_t)h.tile].id;
-            pressCtrl_ = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            if (GetKeyState(VK_CONTROL) & 0x8000) selectMode_ = true;  // Ctrl+click is the same as the Select button: one kind of selection
+            pressCtrl_ = selectMode_;  // Select mode: a click toggles
             pressWasSelected_ = sel_.count(id) > 0;
             if (!pressCtrl_ && !pressWasSelected_) {  // pressing an unselected tile selects just it
                 sel_.clear();
@@ -773,10 +818,14 @@ void NotchWindow::OnLButtonDown(int x, int y) {
         SetCapture(hwnd_);
         Invalidate();
     } else if (h.clip >= 0) {
-        if (shelf_.CopyClip((size_t)h.clip)) {
-            flashClip_ = h.clip;
-            SetTimer(hwnd_, IDT_FLASH, 450, nullptr);
+        if (h.clipPin) {
+            shelf_.TogglePin((size_t)h.clip);  // the row jumps to its new place
+            ClampClip();
+            ClearHover();
+            UpdateHover(x, y);
             Invalidate();
+        } else {
+            PasteClip((size_t)h.clip);
         }
     }
 }
@@ -802,6 +851,7 @@ void NotchWindow::OnLButtonDblClk(int x, int y) {
 void NotchWindow::OnLButtonUp(int, int) {
     if (marquee_) {
         marquee_ = false;
+        if (!sel_.empty()) selectMode_ = true;  // a rubber-band selection shows the checkboxes too
         if (GetCapture() == hwnd_) ReleaseCapture();
         Invalidate();
         return;
@@ -832,26 +882,117 @@ void NotchWindow::OnLButtonUp(int, int) {
     else Retarget();
 }
 
+// Click on a clipboard row: put it on the clipboard and press Ctrl+V in the app that was in front (the notch never
+// takes focus). The notch closes afterwards; hold Shift while clicking to keep it open.
+void NotchWindow::PasteClip(size_t i) {
+    const bool keepOpen = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    HWND fg = GetForegroundWindow();
+    if (!shelf_.CopyClip(i)) return;
+    const bool canPaste = fg && fg != hwnd_ && IsWindow(fg) && IsWindowVisible(fg);
+    if (canPaste) {
+        INPUT in[8]{};
+        int n = 0;
+        auto key = [&](WORD vk, bool up) {
+            in[n].type = INPUT_KEYBOARD;
+            in[n].ki.wVk = vk;
+            in[n].ki.dwFlags = up ? KEYEVENTF_KEYUP : 0;
+            ++n;
+        };
+        if (keepOpen) key(VK_SHIFT, true);  // a held Shift would turn Ctrl+V into "paste as plain text"
+        key(VK_CONTROL, false);
+        key('V', false);
+        key('V', true);
+        key(VK_CONTROL, true);
+        if (keepOpen) key(VK_SHIFT, false);
+        SendInput((UINT)n, in, sizeof(INPUT));
+    }
+    flashClip_ = (int)i;
+    flashPasted_ = canPaste;
+    SetTimer(hwnd_, IDT_FLASH, 450, nullptr);
+    if (canPaste && !keepOpen) Collapse();
+    Invalidate();
+}
+
+namespace {
+// "Ctrl+Alt+V" -> modifiers + virtual key. Returns false for anything it does not understand.
+bool ParseHotkey(const std::wstring& s, UINT& mods, UINT& vk) {
+    mods = MOD_NOREPEAT;
+    vk = 0;
+    size_t pos = 0;
+    while (pos <= s.size()) {
+        size_t e = s.find(L'+', pos);
+        if (e == std::wstring::npos) e = s.size();
+        const std::wstring p = ToLower(s.substr(pos, e - pos));
+        if (p == L"ctrl" || p == L"control") mods |= MOD_CONTROL;
+        else if (p == L"alt") mods |= MOD_ALT;
+        else if (p == L"shift") mods |= MOD_SHIFT;
+        else if (p == L"win") mods |= MOD_WIN;
+        else if (p.size() == 1 && iswalnum(p[0])) vk = (UINT)towupper(p[0]);
+        else if (p == L"space") vk = VK_SPACE;
+        else if (p.size() >= 2 && p[0] == L'f' && iswdigit(p[1])) {
+            const int k = _wtoi(p.c_str() + 1);
+            if (k >= 1 && k <= 24) vk = (UINT)(VK_F1 + k - 1);
+        } else if (!p.empty()) return false;
+        pos = e + 1;
+    }
+    return vk != 0 && (mods & ~(UINT)MOD_NOREPEAT) != 0;
+}
+}  // namespace
+
+void NotchWindow::ApplyHotkey() {
+    if (!hwnd_) return;
+    if (hotkeyOn_) UnregisterHotKey(hwnd_, kHotkeyClipboard);
+    hotkeyOn_ = false;
+    UINT mods = 0, vk = 0;
+    if (ParseHotkey(cfg_.clipboardHotkey, mods, vk)) hotkeyOn_ = RegisterHotKey(hwnd_, kHotkeyClipboard, mods, vk) != 0;  // taken by another app: skipped quietly
+}
+
+void NotchWindow::OnClipHotkey() {
+    const int clip = ClipSlide();
+    if (dormant_ || clip < 0) return;
+    if (expanded_ && OnClipSlide() && clipOpen_) { Collapse(); return; }
+    shelfPriority_ = false;
+    if (!expanded_) Expand();
+    GoTo(clip, 2);
+    OpenClipPanel();
+    if (!CursorOverPill()) SetTimer(hwnd_, IDT_HOVER_OUT, 8000, nullptr);  // opened from the keyboard: closes by itself if left alone
+}
+
 void NotchWindow::OnDockButton(DockBtn b) {
     switch (b) {
+        case DockBtn::Clip:
+            clipOpen_ ? CloseClipPanel() : OpenClipPanel();
+            StartAnim();
+            return;
         case DockBtn::Zip:
-            if (view_ == 0) break;  // the shelf is hidden
+            if (clipOpen_) break;
             if ((!sel_.empty() || shelf_.HasZippable()) && !shelf_.ZipBusy()) {
                 BeginEdit(1, FileShelf::DefaultZipName(), 0);  // name it first, then Enter creates it
                 return;
             }
             break;
         case DockBtn::Snip:
+            if (clipOpen_) break;
             shelf_.StartSnip();
             Collapse();  // get out of the way of the snipping overlay; the shot is staged when ready
             return;
+        case DockBtn::Pause:
+            shelf_.SetPaused(!shelf_.Paused());
+            break;
+        case DockBtn::Select:
+            if (!clipOpen_ && !shelf_.Empty()) {
+                selectMode_ = !selectMode_;
+                if (!selectMode_) sel_.clear();  // leaving Select deselects everything
+            }
+            break;
         case DockBtn::Clear:
-            if (view_ >= 1) {  // split and shelf views clear the shelf, the clipboard view clears the clipboard
+            if (!clipOpen_) {  // the shelf clears the shelf, the clipboard panel clears the clipboard
                 shelf_.Clear();
                 AfterRemove();
                 return;
             }
             shelf_.ClearClips();
+            ClampClip();
             break;
         default:
             break;
@@ -1008,8 +1149,10 @@ void NotchWindow::OnKeyDown(WPARAM vk) {
 void NotchWindow::OnShelfChanged(bool added) {
     PruneSelection();
     ClampScroll();
+    ClampClip();
     Retarget();
     if (added) {  // a zip finished or a screenshot was staged: show it
+        CloseClipPanel();
         shelfPriority_ = true;
         ShowHint();
         shelfPosT_ = ShelfMaxPx(2);
@@ -1082,6 +1225,26 @@ void NotchWindow::OnWheel(int delta, bool horizontal, bool shift) {
         return;
     }
 
+    if (clipOpen_) {  // the clipboard panel: vertical scrolls it, a horizontal swipe closes it and is used up
+        if (!horizontal) {
+            const float mx = ClipMaxPx();
+            clipPosT_ = std::clamp(clipPosT_ + (pad ? units * kPadPx : units / (float)WHEEL_DELTA * 42.f), 0.f, mx);
+            scrollInputT_ = now;
+            ClearHover();
+            StartAnim();
+            return;
+        }
+        if (gMode_ == 2) return;
+        gAccum_ += units;
+        if (!pad || std::fabs(gAccum_) >= kSwipeMin) {
+            gMode_ = 2;
+            gSign_ = sgn;
+            CloseClipPanel();
+            StartAnim();
+        }
+        return;
+    }
+
     const bool shelfScrollable = InputDockReady() && view_ == 2 && ShelfMaxPx(2) > 0.5f;
     auto scrollShelf = [&](float px) {
         shelfPosT_ = std::clamp(shelfPosT_ + px, 0.f, ShelfMaxPx(2));
@@ -1091,26 +1254,23 @@ void NotchWindow::OnWheel(int delta, bool horizontal, bool shift) {
         StartAnim();
     };
     if (!horizontal) {
-        if (pad) {  // a vertical touchpad swipe only scrolls a long shelf; it never changes slide
+        if (pad) {  // a vertical touchpad swipe only scrolls a long list; it never changes slide
             if (shelfScrollable) scrollShelf(units * kPadPx);
             return;
         }
         if (shelfScrollable) {  // mouse wheel on a long shelf: one tile per notch; the start edge moves back to the Split
             const bool atStart = units < 0.f && shelfPosT_ <= 0.5f;
             const bool atEnd = units > 0.f && shelfPosT_ >= ShelfMaxPx(2) - 0.5f;
-            if (atEnd) return;  // the shelf is the last stop on this slide
-            if (!atStart) { scrollShelf(units / (float)WHEEL_DELTA * 79.f); return; }
-            if (now - scrollInputT_ < 0.35f) return;
+            if (!atStart && !atEnd) { scrollShelf(units / (float)WHEEL_DELTA * 79.f); return; }
+            if (atEnd || now - scrollInputT_ < 0.35f) return;  // at either edge: not a navigation, unless the wheel keeps going
         }
     }
 
     if (gMode_ == 2) return;  // this gesture already made its step
-    // The shelf holds: leaving it towards Music takes a fresh heavy swipe, never the tail of the one that just arrived
-    if (OnClipSlide() && view_ == 2 && sgn > 0.f && lastStepT_ >= 0.f && now - lastStepT_ < 0.6f) return;
     gSign_ = sgn;
     gAccum_ += units;
-    // a notch is exact (one event, one step); a touchpad has to travel a real distance, and the Split and the Shelf hold harder
-    const float need = pad ? ((OnClipSlide() && view_ >= 1) ? kSwipeMin * kStickySplit : kSwipeMin) : 0.f;
+    // a notch is exact (one event, one step); a touchpad has to travel a real distance
+    const float need = pad ? kSwipeMin : 0.f;
     if (pad && std::fabs(gAccum_) < need) return;
     gMode_ = 2;
     gSpeed_ = std::fabs(gAccum_) / std::max(now - gT0_, 0.016f);
@@ -1120,30 +1280,316 @@ void NotchWindow::OnWheel(int delta, bool horizontal, bool shift) {
     StartAnim();
 }
 
-void NotchWindow::ShowContextMenu() {
-    HWND prev = GetForegroundWindow();
-    HMENU m = CreatePopupMenu();
-    AppendMenuW(m, MF_STRING | (userDnd_ ? MF_CHECKED : 0), 2, L"Do Not Disturb");
-    AppendMenuW(m, MF_STRING | (showFps_ ? MF_CHECKED : 0), 6, L"Show FPS");
-    AppendMenuW(m, MF_STRING, 3, L"Test notification");
-    AppendMenuW(m, MF_STRING | (unread_ ? 0 : MF_GRAYED), 4, L"Mark all read");
-    AppendMenuW(m, MF_STRING | (notifHist_ ? 0 : MF_GRAYED), 5, L"Clear notifications");
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, 1, L"Quit mydock");
+UINT NotchWindow::RunMenu(const std::vector<MenuEntry>& entries) {
+    std::vector<PopupItem> items;
+    for (const MenuEntry& e : entries) items.push_back({e.id, e.text, e.checked, e.enabled, e.sep});
     POINT p;
     GetCursorPos(&p);
-    SetForegroundWindow(hwnd_);
-    const UINT id = (UINT)TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, p.x, p.y, 0, hwnd_, nullptr);
-    DestroyMenu(m);
-    PostMessageW(hwnd_, WM_NULL, 0, 0);
-    if (prev && prev != hwnd_ && IsWindow(prev)) SetForegroundWindow(prev);  // give focus back
-    if (id == 1) PostQuitMessage(0);
-    else if (id == 2) { userDnd_ = !userDnd_; StartAnim(); Invalidate(); }
-    else if (id == 6) { showFps_ = !showFps_; Invalidate(); }
-    else if (id == 3) NotifyArrived();
-    else if (id == 4) MarkNotifsRead();
-    else if (id == 5) ClearNotifs();
+    const UINT id = ShowPopupMenu(hwnd_, p, items, dpi_ / 96.f);  // our own black popup: never takes focus, so nothing to give back
+    return id;
+}
+
+// ---- clock, tray icon, hide, Do Not Disturb timers ------------------------------------------------
+void NotchWindow::UpdateClock(bool animate) {
+    if (!hwnd_) return;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t b[8];
+    int hr = st.wHour;
+    if (!cfg_.clock24h) hr = hr % 12 == 0 ? 12 : hr % 12;
+    swprintf_s(b, cfg_.clock24h ? L"%02d:%02d" : L"%d:%02d", hr, st.wMinute);
+    if (clockText_ != b) {
+        clockPrev_ = clockText_;
+        clockText_ = b;
+        if (animate && !clockPrev_.empty() && clockPrev_.size() == clockText_.size()) {
+            clockT0_ = NowSec();
+            if (!dormant_ && !expanded_) StartAnim();
+        } else {
+            clockT0_ = -10.f;
+        }
+        Invalidate();
+    }
+    // one timer, aimed at the next minute: no polling, no wake-ups in between
+    KillTimer(hwnd_, IDT_CLOCK);
+    if (cfg_.idleClock && !dormant_) {
+        const UINT ms = (UINT)((60 - st.wSecond) * 1000 - st.wMilliseconds) + 20;
+        SetTimer(hwnd_, IDT_CLOCK, ms, nullptr);
+    }
+}
+
+bool NotchWindow::ClockBusy() const { return cfg_.idleClock && !expanded_ && NowSec() - clockT0_ < kRollSec + 0.05f; }
+
+namespace {
+// A small pill glyph for the tray: black body, white outline, anti-aliased, works on light and dark taskbars.
+HICON MakeTrayIcon(int px) {
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = px;
+    bi.bmiHeader.biHeight = -px;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    HDC dc = GetDC(nullptr);
+    void* bits = nullptr;
+    HBITMAP color = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(nullptr, dc);
+    if (!color || !bits) return nullptr;
+    auto* p = static_cast<uint32_t*>(bits);
+    const float cx = px * 0.5f, cy = px * 0.40f, hw = px * 0.44f, hh = px * 0.19f, r = hh;
+    const float thick = std::max(1.2f, px / 11.f);
+    for (int y = 0; y < px; ++y)
+        for (int x = 0; x < px; ++x) {
+            const float qx = std::fabs((float)x + 0.5f - cx) - (hw - r), qy = std::fabs((float)y + 0.5f - cy) - (hh - r);
+            const float d = std::sqrt(std::max(qx, 0.f) * std::max(qx, 0.f) + std::max(qy, 0.f) * std::max(qy, 0.f)) + std::min(std::max(qx, qy), 0.f) - r;
+            const float outer = std::clamp(0.5f - d, 0.f, 1.f);
+            const float inner = std::clamp(0.5f - (d + thick), 0.f, 1.f);
+            const float ring = std::max(0.f, outer - inner);
+            const uint32_t a = (uint32_t)(outer * 255.f), c = (uint32_t)(ring * 255.f);  // premultiplied: white ring over a black fill
+            p[y * px + x] = (a << 24) | (c << 16) | (c << 8) | c;
+        }
+    HBITMAP mask = CreateBitmap(px, px, 1, 1, nullptr);
+    ICONINFO ii{};
+    ii.fIcon = TRUE;
+    ii.hbmColor = color;
+    ii.hbmMask = mask;
+    HICON ic = CreateIconIndirect(&ii);
+    DeleteObject(color);
+    DeleteObject(mask);
+    return ic;
+}
+}  // namespace
+
+void NotchWindow::AddTray() {
+    if (!hwnd_ || !cfg_.trayIcon || trayAdded_) return;
+    if (!trayIconH_) trayIconH_ = MakeTrayIcon(std::max(16, GetSystemMetrics(SM_CXSMICON)));
+    NOTIFYICONDATAW nid{sizeof(nid)};
+    nid.hWnd = hwnd_;
+    nid.uID = 1;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+    nid.uCallbackMessage = WM_TRAY;
+    nid.hIcon = trayIconH_ ? trayIconH_ : LoadIconW(nullptr, IDI_APPLICATION);
+    wcscpy_s(nid.szTip, L"mydock");
+    if (Shell_NotifyIconW(NIM_ADD, &nid)) {
+        nid.uVersion = NOTIFYICON_VERSION_4;
+        Shell_NotifyIconW(NIM_SETVERSION, &nid);
+        trayAdded_ = true;
+    }
+}
+
+void NotchWindow::RemoveTray() {
+    if (trayAdded_ && hwnd_) {
+        NOTIFYICONDATAW nid{sizeof(nid)};
+        nid.hWnd = hwnd_;
+        nid.uID = 1;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+    trayAdded_ = false;
+    if (trayIconH_) { DestroyIcon(trayIconH_); trayIconH_ = nullptr; }
+}
+
+void NotchWindow::OnTray(WPARAM, LPARAM l) {
+    switch (LOWORD(l)) {
+        case NIN_SELECT:        // left click: hide / show
+        case NIN_KEYSELECT:
+            SetUserHidden(!userHidden_);
+            break;
+        case WM_CONTEXTMENU:    // right click: the same menu as on the notch
+            ShowContextMenu();
+            break;
+        default: break;
+    }
+}
+
+void NotchWindow::SetUserHidden(bool hide) {
+    if (userHidden_ == hide) return;
+    userHidden_ = hide;
+    ApplyGuard(guard_);  // hidden counts like a game: the window is hidden and the renderer is released
+}
+
+void NotchWindow::SetDnd(unsigned long long ms) {
+    userDnd_ = true;
+    KillTimer(hwnd_, IDT_DND);
+    dndEndFt_ = 0;
+    if (ms > 0) {
+        SetTimer(hwnd_, IDT_DND, (UINT)std::min<unsigned long long>(ms, 0x7FFFFFFEull), nullptr);
+        FILETIME ft;
+        GetSystemTimeAsFileTime(&ft);
+        dndEndFt_ = (((unsigned long long)ft.dwHighDateTime << 32) | ft.dwLowDateTime) + ms * 10000ull;
+    }
+    StartAnim();
+    Invalidate();
+}
+
+void NotchWindow::ClearDnd() {
+    KillTimer(hwnd_, IDT_DND);
+    userDnd_ = false;
+    dndEndFt_ = 0;
+    StartAnim();
+    Invalidate();
+}
+
+void NotchWindow::ShowContextMenu() {
+    // milliseconds until the next 08:00 local time (for "until tomorrow")
+    auto msUntil8 = [] {
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        long long now = (st.wHour * 3600 + st.wMinute * 60 + st.wSecond) * 1000ll + st.wMilliseconds;
+        long long at = 8 * 3600 * 1000ll;
+        if (now >= at) at += 24 * 3600 * 1000ll;
+        return (unsigned long long)(at - now);
+    };
+    std::vector<MenuEntry> m;
+    m.push_back({30, userHidden_ ? L"Show mydock" : L"Hide for now", false, true, false});
+    m.push_back({0, L"", false, true, true});
+    if (userDnd_) {
+        std::wstring t = L"Turn off Do Not Disturb";
+        if (dndEndFt_) {
+            FILETIME ft{(DWORD)dndEndFt_, (DWORD)(dndEndFt_ >> 32)}, lft;
+            SYSTEMTIME st;
+            if (FileTimeToLocalFileTime(&ft, &lft) && FileTimeToSystemTime(&lft, &st)) {
+                wchar_t b[48];
+                swprintf_s(b, L"Turn off Do Not Disturb (until %02d:%02d)", st.wHour, st.wMinute);
+                t = b;
+            }
+        }
+        m.push_back({2, t, true, true, false});
+    } else {
+        m.push_back({20, L"Do Not Disturb for 30 minutes", false, true, false});
+        m.push_back({21, L"Do Not Disturb for 1 hour", false, true, false});
+        m.push_back({22, L"Do Not Disturb until tomorrow", false, true, false});
+        m.push_back({23, L"Do Not Disturb until I turn it off", false, true, false});
+    }
+    m.push_back({0, L"", false, true, true});
+    m.push_back({6, L"Show FPS", showFps_, true, false});
+    m.push_back({3, L"Test notification", false, true, false});
+    m.push_back({4, L"Mark all read", false, unread_ != 0, false});
+    m.push_back({5, L"Clear notifications", false, notifHist_, false});
+    m.push_back({0, L"", false, true, true});
+    m.push_back({1, L"Quit mydock", false, true, false});
+    const UINT id = RunMenu(m);
+    switch (id) {
+        case 1: PostQuitMessage(0); break;
+        case 2: ClearDnd(); break;
+        case 20: SetDnd(30ull * 60 * 1000); break;
+        case 21: SetDnd(60ull * 60 * 1000); break;
+        case 22: SetDnd(msUntil8()); break;
+        case 23: SetDnd(0); break;
+        case 30: SetUserHidden(!userHidden_); break;
+        case 6: showFps_ = !showFps_; Invalidate(); break;
+        case 3: NotifyArrived(); break;
+        case 4: MarkNotifsRead(); break;
+        case 5: ClearNotifs(); break;
+        default: break;
+    }
     ArmHoverIfOver();
+}
+
+// Right-click on a clipboard row. The row is found again by id afterwards: the list can change while the menu is open.
+void NotchWindow::ShowClipMenu(int clipIdx) {
+    const auto& clips = shelf_.Clips();
+    if (clipIdx < 0 || clipIdx >= (int)clips.size()) return;
+    const ClipEntry& e = clips[(size_t)clipIdx];
+    const uint32_t cid = e.id;
+    const std::wstring src = e.src;
+    std::wstring srcName = src.empty() ? L"this app" : src;
+    if (srcName.size() > 4 && srcName.compare(srcName.size() - 4, 4, L".exe") == 0) srcName.resize(srcName.size() - 4);
+    std::vector<MenuEntry> m = {{1, L"Paste", false, true, false},
+                                {2, L"Copy", false, true, false},
+                                {0, L"", false, true, true},
+                                {3, e.pinned ? L"Unpin" : L"Pin to top", false, true, false}};
+    if (e.image) m.push_back({4, L"Send to shelf", false, true, false});
+    m.push_back({0, L"", false, true, true});
+    m.push_back({5, L"Delete", false, true, false});
+    m.push_back({6, L"Don't record " + srcName, false, !src.empty(), false});
+    const UINT id = RunMenu(m);
+    const int i = shelf_.IndexOfClipId(cid);
+    if (!id || i < 0) { ArmHoverIfOver(); return; }
+    switch (id) {
+        case 1: PasteClip((size_t)i); break;
+        case 2:
+            if (shelf_.CopyClip((size_t)i)) {
+                flashClip_ = i;
+                flashPasted_ = false;
+                SetTimer(hwnd_, IDT_FLASH, 450, nullptr);
+            }
+            break;
+        case 3: shelf_.TogglePin((size_t)i); break;
+        case 4: shelf_.ClipToShelf((size_t)i); break;
+        case 5: shelf_.RemoveClip((size_t)i); break;
+        case 6:
+            if (!src.empty()) {
+                if (!ContainsNoCase(cfg_.clipExcludeExes, src)) cfg_.clipExcludeExes.push_back(src);
+                shelf_.SetExcludeExes(cfg_.clipExcludeExes);
+                shelf_.RemoveClipsFrom(src);
+                cfg_.Save();  // the control app and the next start see it too
+            }
+            break;
+        default: break;
+    }
+    ClampClip();
+    ClearHover();
+    Invalidate();
+}
+
+// Right-click on a shelf tile: like Explorer, an unselected tile becomes the selection first.
+void NotchWindow::ShowTileMenu(int tileIdx) {
+    const auto& items = shelf_.Items();
+    if (tileIdx < 0 || tileIdx >= (int)items.size()) return;
+    const uint32_t tid = items[(size_t)tileIdx].id;
+    const bool wasSel = sel_.count(tid) > 0;
+    if (!wasSel) {
+        sel_.clear();
+        sel_.insert(tid);
+        Invalidate();
+    }
+    const bool zip = items[(size_t)tileIdx].IsZip();
+    const size_t nsel = sel_.size();
+    wchar_t zipLbl[48], rmLbl[48];
+    if (nsel > 1) swprintf_s(zipLbl, L"Zip %zu selected\u2026", nsel);
+    else wcscpy_s(zipLbl, L"Zip\u2026");
+    if (nsel > 1) swprintf_s(rmLbl, L"Remove %zu from shelf", nsel);
+    else wcscpy_s(rmLbl, L"Remove from shelf");
+    std::vector<MenuEntry> m = {{1, L"Open", false, nsel == 1, false},
+                                {2, L"Show in folder", false, nsel == 1, false},
+                                {3, L"Copy path", false, nsel == 1, false},
+                                {0, L"", false, true, true},
+                                {4, zipLbl, false, !shelf_.ZipBusy() && !zip, false}};
+    if (zip && nsel == 1) m.push_back({5, L"Rename", false, true, false});
+    m.push_back({0, L"", false, true, true});
+    m.push_back({6, rmLbl, false, true, false});
+    const UINT id = RunMenu(m);
+    const int i = shelf_.IndexOfId(tid);
+    if (!id || i < 0) { ArmHoverIfOver(); return; }
+    const std::wstring path = shelf_.Items()[(size_t)i].path;
+    switch (id) {
+        case 1:
+            ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            Collapse();
+            break;
+        case 2:
+            ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"/select,\"" + path + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+            Collapse();
+            break;
+        case 3: shelf_.SetClipboardText(path); break;
+        case 4: OnDockButton(DockBtn::Zip); break;
+        case 5: {
+            std::wstring base = shelf_.Items()[(size_t)i].Name();
+            if (base.size() > 4) base.resize(base.size() - 4);  // strip ".zip"
+            BeginEdit(2, base, tid);
+            break;
+        }
+        case 6: {
+            const std::vector<uint32_t> ids = SelectedIds();
+            for (size_t k = ids.size(); k-- > 0;) {
+                const int idx = shelf_.IndexOfId(ids[k]);
+                if (idx >= 0) shelf_.RemoveAt((size_t)idx, true);
+            }
+            AfterRemove();
+            break;
+        }
+        default: break;
+    }
+    Invalidate();
 }
 
 // ------------------------------------------------------------------ notification visuals
@@ -1273,8 +1719,27 @@ void NotchWindow::ClearNotifs() {
     StartAnim();
 }
 
+void NotchWindow::OpenClipPanel() {
+    if (clipOpen_ || !expanded_ || !OnClipSlide()) return;
+    if (notifOpen_) CloseNotifList();
+    clipOpen_ = true;
+    clipPosT_ = clipPos_ = 0.f;
+    selectMode_ = false;
+    sel_.clear();
+    ClearHover();
+    StartAnim();
+}
+
+void NotchWindow::CloseClipPanel() {
+    if (!clipOpen_) return;
+    clipOpen_ = false;
+    ClearHover();
+    StartAnim();
+}
+
 void NotchWindow::OpenNotifList() {
     if (notifOpen_ || !expanded_) return;
+    CloseClipPanel();
     notifOpen_ = true;
     notifScroll_ = notifScrollT_ = 0.f;
     ClearHover();
@@ -1334,8 +1799,8 @@ float NotchWindow::BellSwing() const {
 }
 
 bool NotchWindow::NotifBusy() const {
-    return (unread_ > 0 && (NotifAge() < 0.5f || (NotifAge() > kPreviewSec - 0.3f && NotifAge() < kPreviewSec + 0.1f))) || bannerWide_ != BannerWanted() ||
-           std::fabs((ChipWanted() ? 1.f : 0.f) - chipA_) > 0.002f || std::fabs((notifOpen_ ? 1.f : 0.f) - notifOpenAnim_) > 0.002f || std::fabs(notifScrollT_ - notifScroll_) > 0.002f ||
+    return ClockBusy() || (unread_ > 0 && (NotifAge() < 0.5f || (NotifAge() > kPreviewSec - 0.3f && NotifAge() < kPreviewSec + 0.1f))) || bannerWide_ != BannerWanted() ||
+           std::fabs((ChipWanted() ? 1.f : 0.f) - chipA_) > 0.002f || std::fabs((notifOpen_ ? 1.f : 0.f) - notifOpenAnim_) > 0.002f || std::fabs((clipOpen_ ? 1.f : 0.f) - clipOpenAnim_) > 0.002f || std::fabs(notifScrollT_ - notifScroll_) > 0.002f ||
            std::fabs(GlowTarget() - glow_) >= 0.002f || (unread_ > 0 && NotifAge() <= 3.5f);
 }
 
@@ -1408,6 +1873,9 @@ bool NotchWindow::StepNotif(float dt) {
         const float to = notifOpen_ ? 1.f : 0.f;
         notifOpenAnim_ += (to - notifOpenAnim_) * (1.f - std::exp(-dt / 0.07f));
         if (std::fabs(to - notifOpenAnim_) < 0.002f) notifOpenAnim_ = to;
+        const float ct = clipOpen_ ? 1.f : 0.f;
+        clipOpenAnim_ += (ct - clipOpenAnim_) * (1.f - std::exp(-dt / 0.07f));
+        if (std::fabs(ct - clipOpenAnim_) < 0.002f) clipOpenAnim_ = ct;
         notifScrollT_ = std::clamp(notifScrollT_, 0.f, NotifMaxScroll());
         notifScroll_ += (notifScrollT_ - notifScroll_) * (1.f - std::exp(-dt / 0.06f));
         if (std::fabs(notifScrollT_ - notifScroll_) < 0.002f) notifScroll_ = notifScrollT_;
@@ -1449,7 +1917,7 @@ void NotchWindow::StopPump() {
 
 void NotchWindow::StartAnim() {
     if (dormant_ || !hwnd_) return;
-    const bool moving = !(sw_.Settled() && sh_.Settled() && sop_.Settled() && sslide_.Settled() && sview_.Settled() && sext_.Settled()) || ScrollBusy() || HintBusy() || NotifBusy() || DropBusy();
+    const bool moving = !(sw_.Settled() && sh_.Settled() && sop_.Settled() && sslide_.Settled() && sview_.Settled() && sext_.Settled()) || ScrollBusy() || HintBusy() || NotifBusy() || DropBusy() || (expanded_ && NowSec() - expandT0_ < 0.4f);
     if (!moving) {
         if (!animating_) RenderNow();
         return;
@@ -1500,6 +1968,7 @@ Scene NotchWindow::BuildScene() const {
     s.pillH = sh_.x;
     const float idle = IdleWidth();
     s.progress = std::clamp((sw_.x - sext_.x - idle) / (kExpW - idle), 0.f, 1.f);
+    s.contentGate = expanded_ ? std::clamp((NowSec() - expandT0_ - 0.09f) / 0.14f, 0.f, 1.f) : 1.f;
     s.idleExt = sext_.x;
     s.slidePos = sslide_.x;
     s.slideTitles = &slideTitles_;
@@ -1508,6 +1977,9 @@ Scene NotchWindow::BuildScene() const {
     s.dragHot = dragActive_;
     s.mic = mic_;
     s.timerText = &timerText_;
+    s.clockText = cfg_.idleClock ? &clockText_ : nullptr;
+    s.clockPrev = &clockPrev_;
+    s.clockRoll = std::clamp((NowSec() - clockT0_) / kRollSec, 0.f, 1.f);
     s.unread = unread_;
     s.notifHist = notifHist_;
     s.dnd = NotifDnd();
@@ -1546,6 +2018,11 @@ Scene NotchWindow::BuildScene() const {
     s.debugText = showFps_ ? &dbgText_ : nullptr;
     d.view = sview_.x;
     d.clips = &shelf_.Clips();
+    d.clipScroll = clipPos_;
+    d.clipOpen = clipOpenAnim_;
+    d.clipPaused = shelf_.Paused();
+    d.flashPasted = flashPasted_;
+    d.hoverClipPin = hoverClipPin_;
     if (expanded_) {
         d.hoverBtn = hoverBtn_;
         d.hoverTile = hoverTile_;
@@ -1555,6 +2032,7 @@ Scene NotchWindow::BuildScene() const {
     d.flashClip = flashClip_;
     d.selected = &sel_;
     d.dragging = draggingOut_;
+    d.selectMode = selectMode_;
     d.dropLimit = cfg_.autoCleanAfterDrops;
     d.marquee = marquee_;
     d.marqueeRect = D2D1_RECT_F{std::min(mqX0_, mqX1_), std::min(mqY0_, mqY1_), std::max(mqX0_, mqX1_), std::max(mqY0_, mqY1_)};
@@ -1612,8 +2090,9 @@ LRESULT CALLBACK NotchWindow::WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 
 LRESULT NotchWindow::Handle(UINT m, WPARAM w, LPARAM l) {
+    if (taskbarMsg_ && m == taskbarMsg_) { trayAdded_ = false; AddTray(); return 0; }  // Explorer restarted: the icon is gone
     // File Dock backend: worker-thread results, clipboard updates and its own timers.
-    if (m == WM_CLIPBOARDUPDATE || m == WM_SHELF_ZIPDONE || m == WM_SHELF_SNIPFILE ||
+    if (m == WM_CLIPBOARDUPDATE || m == WM_SHELF_ZIPDONE || m == WM_SHELF_SNIPFILE || m == WM_SHELF_CLIPIMG ||
         (m == WM_TIMER && w >= 100)) {
         if (shelf_.HandleMessage(m, w, l)) return 0;
     }
@@ -1624,6 +2103,9 @@ LRESULT NotchWindow::Handle(UINT m, WPARAM w, LPARAM l) {
             ScreenToClient(hwnd_, &p);
             return PointInPill(p) ? HTCLIENT : HTTRANSPARENT;
         }
+        case WM_HOTKEY:
+            if (w == kHotkeyClipboard) OnClipHotkey();
+            return 0;
         case WM_MOUSEACTIVATE:
             return editMode_ ? MA_ACTIVATE : MA_NOACTIVATE;
         case WM_SETCURSOR:
@@ -1661,13 +2143,19 @@ LRESULT NotchWindow::Handle(UINT m, WPARAM w, LPARAM l) {
             }
             return 0;
         case WM_RBUTTONUP:
-            if (!editMode_) ShowContextMenu();
+            if (!editMode_) {
+                const DockHit h = expanded_ && !notifOpen_ ? HitDock(GET_X_LPARAM(l), GET_Y_LPARAM(l)) : DockHit{};
+                if (h.clip >= 0) ShowClipMenu(h.clip);
+                else if (h.tile >= 0) ShowTileMenu(h.tile);
+                else ShowContextMenu();
+            }
             return 0;
         case WM_CHAR:
             if (editMode_) { OnChar((wchar_t)w); return 0; }
             break;
         case WM_KEYDOWN:
             if (editMode_) { OnKeyDown(w); return 0; }
+            if (w == VK_ESCAPE && clipOpen_) { CloseClipPanel(); return 0; }
             if (w == VK_ESCAPE && notifOpen_) { CloseNotifList(); StartAnim(); return 0; }
             break;
         case WM_KILLFOCUS:
@@ -1708,6 +2196,12 @@ LRESULT NotchWindow::Handle(UINT m, WPARAM w, LPARAM l) {
                     hoverDeferred_ = false;
                     if (!expanded_) Expand();
                     break;
+                case IDT_CLOCK:
+                    UpdateClock(true);
+                    break;
+                case IDT_DND:
+                    ClearDnd();
+                    break;
                 case IDT_CHIP:
                     KillTimer(hwnd_, IDT_CHIP);
                     StartAnim();
@@ -1726,6 +2220,12 @@ LRESULT NotchWindow::Handle(UINT m, WPARAM w, LPARAM l) {
                     Invalidate();
                     break;
             }
+            return 0;
+        case WM_TRAY:
+            OnTray(w, l);
+            return 0;
+        case WM_TIMECHANGE:  // clock set, time zone, wake from sleep: show the right time and re-aim the timer
+            UpdateClock(false);
             return 0;
         case WM_DPICHANGED:
         case WM_DISPLAYCHANGE:

@@ -33,6 +33,7 @@ add_executable(mydock WIN32
   src/NotchRender.cpp
   src/Icons.cpp
   src/AppLaunch.cpp
+  src/PopupMenu.cpp
   src/ContextGuard.cpp
   src/DropTarget.cpp
   src/FileShelf.cpp

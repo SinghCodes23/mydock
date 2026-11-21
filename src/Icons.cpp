@@ -63,6 +63,14 @@ std::string IconData(IconKind k) {
             return "M4 14v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5";
         case IconKind::ArrowDown:
             return "M12 3v10 M8 9.5l4 4 4-4";
+        case IconKind::Pin:
+            return "M12 16v5 M8 3h8 M9 3v7l-3 6h12l-3-6V3";
+        case IconKind::Pause:
+            return "M8 5v14 M16 5v14";
+        case IconKind::Play:
+            return "M8 5l11 7-11 7z";
+        case IconKind::Select:
+            return RRect(3, 3, 18, 18, 4) + "M8 12.4l2.8 2.8L16.2 9.4";
         default:
             return {};
     }
@@ -224,7 +232,7 @@ bool IconForSlide(const std::wstring& id, IconKind& out) {
     else if (id == L"controls") out = IconKind::Controls;
     else if (id == L"launcher") out = IconKind::Magnifier;
     else if (id == L"clock") out = IconKind::Clock;
-    else if (id == L"clipboard") out = IconKind::Clipboard;
+    else if (id == L"clipboard") out = IconKind::TrayBox;  // the Files slide; the clipboard icon is the panel button
     else return false;
     return true;
 }

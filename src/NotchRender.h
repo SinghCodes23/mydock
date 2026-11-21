@@ -20,7 +20,7 @@
 
 namespace mydock {
 
-enum class DockBtn { None = -1, Zip, Snip, Clear };
+enum class DockBtn { None = -1, Zip, Snip, Clear, Select, Pause, Clip };
 
 // All geometry below is in DIPs. Pill-local coordinates have their origin at the pill's
 // top-left; the pill is horizontally centred inside the (fixed size) window.
@@ -38,6 +38,7 @@ inline constexpr int kIconDip = 32;
 inline D2D1_RECT_F ClearBtn(float w) { const float r = w - 52.f; return {r - 24.f, 10.f, r, 32.f}; }
 inline D2D1_RECT_F SnipBtn(float w) { D2D1_RECT_F c = ClearBtn(w); return {c.left - 4.f - 24.f, 10.f, c.left - 4.f, 32.f}; }
 inline D2D1_RECT_F ZipBtn(float w) { D2D1_RECT_F s = SnipBtn(w); return {s.left - 4.f - 24.f, 10.f, s.left - 4.f, 32.f}; }
+inline D2D1_RECT_F SelectBtn(float w) { D2D1_RECT_F z = ZipBtn(w); return {z.left - 4.f - 24.f, 10.f, z.left - 4.f, 32.f}; }
 
 // The clipboard slide holds two halves that trade width: view 0 = clipboard only, 1 = split, 2 = shelf only.
 struct DeckRegions {
@@ -53,7 +54,24 @@ inline DeckRegions Deck(float w, float view) {
 inline int TilesFit(float sx0, float sx1) { return std::max(1, (int)((sx1 - sx0 + 7.f) / 79.f)); }
 inline D2D1_RECT_F TileIn(float sx0, int slot) { float x = sx0 + slot * 79.f; return {x, 40.f, x + 72.f, 122.f}; }
 inline D2D1_RECT_F TileCloseIn(float sx0, int slot) { D2D1_RECT_F t = TileIn(sx0, slot); return {t.right - 20.f, t.top + 2.f, t.right - 2.f, t.top + 20.f}; }
-inline D2D1_RECT_F ClipRowIn(float cx0, float cx1, int i) { float y = 40.f + i * 21.f; return {cx0, y, cx1, y + 19.f}; }
+// Clipboard list: rows of different height scroll vertically inside y 40..124.
+inline constexpr float kClipTop = 40.f, kClipBottom = 124.f, kClipGap = 2.f;
+inline float ClipRowH(const ClipEntry& e) { return e.image ? 40.f : 19.f; }
+inline float ClipY(const std::vector<ClipEntry>& c, size_t i) {  // content-space top of row i
+    float y = 0.f;
+    for (size_t k = 0; k < i && k < c.size(); ++k) y += ClipRowH(c[k]) + kClipGap;
+    return y;
+}
+inline float ClipContentH(const std::vector<ClipEntry>& c) { return c.empty() ? 0.f : ClipY(c, c.size()) - kClipGap; }
+inline D2D1_RECT_F ClipRowIn(float cx0, float cx1, const std::vector<ClipEntry>& c, size_t i, float scroll) {
+    const float y = kClipTop + ClipY(c, i) - scroll;
+    return {cx0, y, cx1, y + ClipRowH(c[i])};
+}
+inline D2D1_RECT_F ClipPinIn(const D2D1_RECT_F& r) { const float cy = (r.top + r.bottom) * 0.5f; return {r.right - 24.f, cy - 10.f, r.right - 4.f, cy + 10.f}; }
+inline constexpr float kHdrX = 42.f;  // header text starts here on the shelf slide and in the clipboard panel
+inline D2D1_RECT_F ClipIconBtn() { return {10.f, 10.f, 34.f, 32.f}; }  // top-left of the shelf slide: opens the clipboard panel
+inline D2D1_RECT_F PauseBtn(float x0) { return {x0 + 74.f, 10.f, x0 + 98.f, 32.f}; }
+inline bool PauseVisible(const DeckRegions& r) { return r.cx1 - r.cx0 > 126.f; }
 inline D2D1_RECT_F BottomBarIn(float sx0, float sx1) { return {sx0, 129.f, sx1, 145.f}; }
 inline bool Contains(const D2D1_RECT_F& r, float x, float y) {
     return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
@@ -70,7 +88,13 @@ struct DockScene {
     float hintA = 1.f;              // the how-to hint under the shelf: shows briefly, then on hover
     float scrollPx = 0.f;           // shelf scroll offset in DIPs (smooth)
     float view = 0.f;               // 0 = clipboard, 1 = split, 2 = shelf (animated)
-    const std::vector<std::wstring>* clips = nullptr;
+    const std::vector<ClipEntry>* clips = nullptr;
+    float clipScroll = 0.f;         // clipboard list scroll offset in DIPs (smooth)
+    bool clipPaused = false;
+    bool flashPasted = false;       // the flashing row says "Pasted" instead of "Copied"
+    bool hoverClipPin = false;
+    bool panel = false;             // drawn as the clipboard panel (full width, over the shelf)
+    float clipOpen = 0.f;           // 0..1 how far the panel is open
     DockBtn hoverBtn = DockBtn::None;
     int hoverTile = -1;             // absolute item index
     bool hoverClose = false;
@@ -78,6 +102,7 @@ struct DockScene {
     int flashClip = -1;
     const std::unordered_set<uint32_t>* selected = nullptr;  // selected item ids
     int dropLimit = 0;              // drops before a tile leaves the dock (0 = never); drives the dots
+    bool selectMode = false;        // Select button on: a click toggles a tile, checkboxes show
     bool dragging = false;          // selected tiles are being dragged out (dimmed)
     bool marquee = false;           // rubber-band selection rectangle active
     D2D1_RECT_F marqueeRect{};      // pill-local DIPs
@@ -109,6 +134,10 @@ struct NotifLine {
 struct Scene {
     float pillW = layout::kIdleW, pillH = layout::kIdleH;
     float progress = 0.f;       // 0 = idle pill, 1 = fully expanded
+    const std::wstring* clockText = nullptr;  // idle pill clock "HH:MM" (nullptr = show the name)
+    const std::wstring* clockPrev = nullptr;
+    float clockRoll = 1.f;      // 0..1 digit roll progress
+    float contentGate = 1.f;    // 0..1: content fades in 90 ms after the pill starts to open
     float slidePos = 0.f;       // fractional index into slideTitles (scroll animation)
     const std::vector<std::wstring>* slideTitles = nullptr;
     const std::vector<std::wstring>* slideIds = nullptr;
@@ -151,16 +180,24 @@ private:
     void DrawIcon(IconKind kind, float cx, float cy, float size, D2D1_COLOR_F color, float strokeScale = 1.f,
                   float rot = 0.f, float ox = 12.f, float oy = 12.f);  // rot: radians about (ox, oy) in 24-grid units
     bool EnsureGlow();
+    void DrawClock(float x0, float x1, float h, const std::wstring& cur, const std::wstring& prev, float roll, float a);
+    float clockDigitW_ = 0.f, clockColonW_ = 0.f;
     bool EnsureSpot();
+    bool EnsureFade();
+    void EdgeFade(float x0, float x1, float y0, float y1, bool toRight, float a);  // matte-black fade: content melts into the pill
     ID2D1StrokeStyle* DashStyle(float timeSec);
     void Text(const wchar_t* t, UINT32 n, IDWriteTextFormat* f, const D2D1_RECT_F& r, D2D1_COLOR_F c);
     IDWriteTextFormat* MakeFormat(float size, DWRITE_FONT_WEIGHT w, DWRITE_TEXT_ALIGNMENT a, bool ellipsis);
     ID2D1Bitmap1* Icon(const ShelfItem& it);
+    ID2D1Bitmap1* ClipThumb(const ClipEntry& e);
+    void PruneClipThumbs(const std::vector<ClipEntry>& clips);
+    void EdgeFadeV(float x0, float x1, float y0, float y1, bool toBottom, float a);
     void DrawAppIcon(const NotifLine& n, float cx, float cy, float size, float alpha);
     void PruneIcons(const std::vector<ShelfItem>& items);
 
     template <class T> using Ptr = Microsoft::WRL::ComPtr<T>;
 
+    std::unordered_map<uint32_t, Ptr<ID2D1Bitmap1>> clipThumbs_;
     struct IconEntry { int px = 0; Ptr<ID2D1Bitmap1> bmp; };
 
     Ptr<ID3D11Device> d3d_;
@@ -178,6 +215,7 @@ private:
     Ptr<ID2D1Bitmap1> noise_;
     Ptr<ID2D1BitmapBrush1> noiseBrush_;
     Ptr<ID2D1RadialGradientBrush> glowBrush_;  // warm orange, centre -> clear
+    Ptr<ID2D1LinearGradientBrush> fadeBrush_;  // fading previews at the edges of the halves and the shelf
     Ptr<ID2D1RadialGradientBrush> spotBrush_;  // white light that follows the cursor over the drop box
     Ptr<ID2D1StrokeStyle> dashStyle_[20];      // marching dashes, one style per offset step
     Ptr<IDWriteTextFormat> fLabel_, fTitle_, fSmall_, fRow_, fHdr_, fBtn_, fTile_;

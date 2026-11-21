@@ -239,6 +239,8 @@ Config::Config() {
     mediaExes = {L"vlc.exe", L"mpv.exe", L"wmplayer.exe", L"potplayermini64.exe",
                  L"potplayermini.exe", L"mpc-hc64.exe", L"mpc-hc.exe", L"mpc-be64.exe",
                  L"video.ui.exe", L"spotify.exe"};
+    clipExcludeExes = {L"keepass.exe", L"keepassxc.exe", L"1password.exe", L"bitwarden.exe", L"lastpass.exe",
+                       L"dashlane.exe", L"enpass.exe", L"nordpass.exe", L"roboform.exe"};
     slides = {{L"clipboard", true}, {L"music", true}, {L"controls", true}, {L"launcher", true}, {L"clock", true}};
 }
 
@@ -297,10 +299,15 @@ bool Config::Load() {
     ReadBool(root, "showTimerOnMinimizedDock", c.showTimerOnMinimizedDock);
     ReadStr(root, "launcherHotkey", c.launcherHotkey);
     ReadStr(root, "micMuteHotkey", c.micMuteHotkey);
+    ReadStr(root, "clipboardHotkey", c.clipboardHotkey);
+    ReadExeList(root, "clipExcludeExes", c.clipExcludeExes);
     ReadInt(root, "monitorIndex", c.monitorIndex, 0, 15);
     ReadInt(root, "offsetX", c.offsetX, -4000, 4000);
     ReadStr(root, "theme", c.theme);
     ReadBool(root, "uiSounds", c.uiSounds);
+    ReadBool(root, "idleClock", c.idleClock);
+    ReadBool(root, "clock24h", c.clock24h);
+    ReadBool(root, "trayIcon", c.trayIcon);
 
     if (auto* sl = root.Get("slides"); sl && sl->t == JVal::Arr) {
         std::vector<SlideEntry> out;
@@ -350,9 +357,14 @@ bool Config::Save() const {
     j += std::string("  \"showTimerOnMinimizedDock\": ") + B(showTimerOnMinimizedDock) + ",\n";
     j += "  \"launcherHotkey\": " + Esc(launcherHotkey) + ",\n";
     j += "  \"micMuteHotkey\": " + Esc(micMuteHotkey) + ",\n";
+    j += "  \"clipboardHotkey\": " + Esc(clipboardHotkey) + ",\n";
+    j += "  \"clipExcludeExes\": " + StrList(clipExcludeExes) + ",\n";
     j += "  \"monitorIndex\": " + std::to_string(monitorIndex) + ",\n";
     j += "  \"offsetX\": " + std::to_string(offsetX) + ",\n";
     j += "  \"theme\": " + Esc(theme) + ",\n";
+    j += std::string("  \"idleClock\": ") + B(idleClock) + ",\n";
+    j += std::string("  \"clock24h\": ") + B(clock24h) + ",\n";
+    j += std::string("  \"trayIcon\": ") + B(trayIcon) + ",\n";
     j += std::string("  \"uiSounds\": ") + B(uiSounds) + "\n}\n";
 
     std::wstring tmp = path + L".tmp";

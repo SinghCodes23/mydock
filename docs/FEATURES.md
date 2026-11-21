@@ -17,7 +17,7 @@ Legend: [x] built, [ ] planned. Phase numbers match `docs/PHASES.md`.
 - [ ] Clipboard slide splits in half when files are staged: clipboard left, shelf right, 2-3 horizontal cards each, last card fades at the divider / right edge
 - [ ] Swipe (two-finger) or wheel moves clipboard-full <-> split <-> shelf-full, animated both ways; wheel scrolls content first, then changes view; no click-drag swipe
 - [ ] Dragging a file in jumps to the shelf view
-- [ ] Clipboard: 20 items, images at full pixel size (PNG on disk, thumbnails in RAM, ~100 MB cap), pinning, click = paste into the app you were using, Ctrl+Alt+V opens the slide, exclude-apps list, pause button, never records password-manager copies
+- [x] Clipboard: 20 items, images at full pixel size (PNG on disk, thumbnails in RAM, ~100 MB cap), pinning, click = paste into the app you were using, Ctrl+Alt+V opens the slide, exclude-apps list, pause button, never records password-manager copies (built, see "Clipboard rebuild")
 - [ ] Snip in a shared header (scissors icon) + hotkey; Zip uses a zipper-file icon
 - [ ] Right-click menus: shelf file (open, show in folder, copy path, remove, rename zip, zip selected), clipboard item (pin, paste plain text, delete, don't record this app)
 - [ ] Bell top-right on every slide
@@ -110,3 +110,65 @@ Legend: [x] built, [ ] planned. Phase numbers match `docs/PHASES.md`.
 
 - Shelf -> Music: from the shelf a fresh, heavy right-to-left swipe (1.8x the normal travel) goes on to Music. The tail of the swipe that arrived at the shelf is ignored for 0.6 s, so the shelf still holds.
 - Hover: the top-edge strip now also opens the notch while the pill is click-through (browser in front), and a stale "hover armed" flag expires after 1.5 s so hover can never stay dead.
+
+## Split view PR 2
+
+- Fading previews: the clipboard cards melt into the pill towards the split, the shelf's edge facing the clipboard fades, and shelf tiles fade at the edges they scroll under (only while there is more to scroll).
+- Select button (checkbox icon) left of Zip in the shelf header. On: a click toggles a tile, tiles show a checkbox instead of the remove button, the header says "Select files" / "N selected". Zip and drag-out use the selection as before. Turns off by itself when the shelf empties.
+- Drag thumbnail with count badge: already done by SHDoDragDrop (round 3).
+- Select button: turning it off now deselects everything.
+- Select button is hidden while the shelf is empty.
+
+## Clipboard rebuild
+
+- History of 20 items, text or image. Pinned items sit on top (max 10) and survive Clear; the newest copy goes below them.
+- Images: any copied picture (when there is no text with it) is encoded to a full-size PNG in `%TEMP%\mydock\Clip_*.png` on a worker thread, a 96x56 thumbnail stays in RAM. PNGs are capped at 100 MB (oldest unpinned go first) and are deleted on quit and at the next start. The same picture copied again just rises to the top.
+- Text longer than 20000 characters is not recorded (never cut in half, because a click now pastes it).
+- Click a row: it goes back on the clipboard and Ctrl+V is sent to the app that was in front; the notch closes. Hold Shift to keep it open. If nothing was in front the row just says "Copied". Pin button on the right of each row (shown on hover).
+- Pause button next to the "Clipboard" title (hidden when the half is narrow): pauses recording until clicked again or until mydock restarts.
+- Never recorded: copies with the password-manager opt-out marker, copies from the apps in `clipExcludeExes` (config, default list of password managers), and anything while paused.
+- Ctrl+Alt+V (config key `clipboardHotkey`) opens the notch on the clipboard slide; pressing it again closes. Opened this way it closes by itself after 8 s if the cursor is not on it.
+- The list scrolls vertically (touchpad swipe, mouse wheel) with fading top and bottom edges.
+- Master Control notes: `docs/CONTROL.md`.
+- One selection style: Ctrl+click and the rubber-band selection switch the Select mode (checkboxes) on, same as the Select button.
+
+## Black right-click menu
+- The right-click menu is owner-drawn: matte black like the notch, soft rounded highlight, tick for checked items, grey for disabled. The process is also switched to the dark menu frame (uxtheme ordinal 135/136, skipped if missing). All future menus (clipboard / shelf items) reuse this.
+
+## Right-click menus (black, same style)
+
+- **Clipboard row**: Paste, Copy, Pin to top / Unpin, Send to shelf (images only), Delete, Don't record <app>. "Don't record" adds the app to `clipExcludeExes` in the config, removes what it already copied and saves. "Paste as plain text" is not needed: the history only keeps plain text, so every paste is plain.
+- **Shelf tile**: Open, Show in folder, Copy path, Zip... (or "Zip N selected..."), Rename (zip tiles), Remove from shelf (or "Remove N from shelf"). Like Explorer, right-clicking an unselected tile selects it first; a tile inside a selection acts on the whole selection.
+- Empty space still opens the general menu (Do Not Disturb, Show FPS, Test notification...).
+- Each clipboard entry now remembers the app that copied it (`src`).
+- Menus lose Windows' light outline: a thread hook sets the DWM border colour to none on every menu window and clips it 1 px inside (rounded).
+
+## Animation engine (Phase 2.2a, Motion Lab numbers applied)
+
+- Expand: spring k 510, c 55 (damping 1.218, no bounce). Collapse: k 520, c 46 (1.009). Slide and split/shelf view: k 370, c 38 (0.988). Tile landing (k 200, c 16) and the drop ripple (250 ms, strength 0.1) were already in.
+- Content delay 90 ms: when the notch opens the pill starts to grow at once and the content fades in 90 ms later (over 140 ms).
+- The widening idle preview uses the collapse numbers, so its two sides move together with the pill.
+- Menus: corners are rounded to the Windows 11 radius (8 DIP, scaled by DPI).
+
+## Own popup menu (replaces the system menu)
+
+The Windows menu kept drawing its light 1 px frame and square corners. All right-click menus now use `PopupMenu.cpp`: a layered popup drawn with Direct2D, matte black, 8 DIP rounded corners with anti-aliasing, no frame, no outline, short fade-in. It never takes focus (the app in front stays in front), flips left/up near screen edges, and works with the mouse and Up / Down / Enter / Esc. A click anywhere else closes it.
+
+## Clipboard panel (replaces the split view)
+
+- The split view and its three views are gone. The first slide is now **Files** (the shelf, full width, id still `clipboard` in the config; nav icon = tray box).
+- The clipboard is a **panel over the Files slide**, opened by the clipboard icon at the **top left** of that slide (the other slides keep their top-left for the launcher later). It fades in like the notification list and closes with the same icon, Esc, a horizontal swipe (which only closes it), a click-to-paste, or when the notch collapses.
+- The panel header has the title, the pause button and Clear (clipboard). Select / Zip / Snip belong to the shelf and are hidden while the panel is open. Rows, pins, menus and scrolling work as before, now at the full width.
+- Opening the notification list closes the panel and the other way round. Dropping files or a finished zip / snip closes the panel and shows the shelf.
+- Ctrl+Alt+V opens the notch on Files with the panel open; pressing it again closes the notch.
+- Opening the notch still lands on Music; the Files slide is one swipe to the left of it.
+- Navigation is one slide per swipe everywhere now: the split/shelf magnets and the heavy swipe are removed. A long shelf scrolls by touchpad or wheel; at its ends the wheel does not navigate.
+- Leftovers to remove later (inert now): the `Deck()` split regions and the `view_` plumbing, the clipboard-half code path in `DrawDock` that the panel reuses at view 0.
+
+## Pill states, part 1 (Phase 2.3)
+
+- **Idle clock**: the idle pill shows the time (24 h, `clock24h`) instead of the name (`idleClock`). Every character has a fixed cell, so nothing shifts; when a digit changes it rolls (old digit up and out, new one rises from below, 380 ms). One timer aimed at the next minute: no polling. Also refreshed after sleep or a clock change.
+- **Tray icon** (`trayIcon`, always present): left click = Hide for now / Show; right click = the menu. It comes back by itself when Explorer restarts.
+- **Hide for now**: in the tray menu and the notch menu. The window hides and the renderer is released, like when a game is in front, until you show it from the tray icon.
+- **Do Not Disturb timers**: 30 minutes, 1 hour, until tomorrow (08:00) or until turned off; the menu shows "until HH:MM" while one runs. One timer per DND, no polling.
+- The popup menu now also closes on a click anywhere else, even outside our windows (mouse hook while it is open).
