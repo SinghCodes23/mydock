@@ -27,6 +27,15 @@ enum class IconKind {
     Pin,
     Pause,
     Play,
+    Battery,
+    Prev,
+    Shuffle,
+    Repeat,
+    Lyrics,
+    Volume,
+    VolumeMute,
+    Next,
+    BatteryBolt,
     Count
 };
 
