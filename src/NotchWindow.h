@@ -204,9 +204,19 @@ private:
     float level_ = 0.f;
     int meterTicks_ = 0;
     void UpdateVinylTimer();
+    float vinylVel_ = 0.f, vinylAngle_ = 0.f, lastVinylT_ = 0.f, playA_ = 0.f;  // the record spins up and winds down
+    bool lyricsOn_ = false;     // the lyrics button's state; it survives collapsing (the idle pill then shows the lines)
+    bool hideHotkeyOn_ = false;
+    std::wstring idleLyric_, idleLyricPrev_;
+    float lyrChangeT_ = -10.f;
+    float accCur_[3] = {0.f, 0.f, 0.f}, accA_ = 0.f;  // eased album colour
+    bool mediaStale_ = false;   // paused for 30 minutes: the Music slide goes back to the clock
+    void SyncLyricsOpen();
+    bool LyricsIdleWide() const { return lyricsOn_ && lyrState_ == LyricsState::Ready; }
+    bool AccentBusy() const;
     bool lyricsOpen_ = false;
     float lyrAnim_ = 0.f, lyrScroll_ = 0.f;
-    int lyrIdx_ = 0;
+    int lyrIdx_ = -1;
     LyricsState lyrState_ = LyricsState::None;
     std::vector<LyricLine> lyrLines_;
     uint64_t lyrGen_ = 0;
@@ -225,7 +235,7 @@ private:
     int64_t seekPosMs_ = 0;
     void SeekTo(int x);         // while dragging: follow the cursor
     void EndSeek(bool commit);
-    bool MediaActive() const { return mi_.active && !mi_.title.empty(); }
+    bool MediaActive() const { return mi_.active && !mi_.title.empty() && !mediaStale_; }
     bool MusicIdle() const;
     int64_t MediaPosMs() const;
     int MediaHit(int x, int y, float* frac) const;  // 1 prev, 2 play/pause, 3 next, 4 seek bar (frac), 0 none

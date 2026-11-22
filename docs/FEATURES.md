@@ -204,3 +204,13 @@ The Windows menu kept drawing its light 1 px frame and square corners. All right
 - Window is now 680 wide (the pill is still clipped by its region, so nothing outside it is hit).
 - Idle music pill (collapsed, playing): a record turning at 33 1/3 rpm with the album art as its label, title over artist, and four level bars driven by the app's real output level (`IAudioMeterInformation`). A fixed 246 wide; toasts stay inside it, and a notification preview puts its logo and the bell in the growth zones either side. The 30 fps timer runs only while that pill is on screen and stops when music pauses or the pill hides.
 - Shelf nav icon is drawn filled and bright while files are staged (the idle music pill has no room for the shelf badge).
+
+## Album colour, lyrics mode, hide hotkey
+- Album colour: `MediaSession` picks a dominant colour from the 128 px art (saturation-weighted, lifted so it shows on black). The Music slide gets a soft wash plus a halo behind the art; the idle pill gets a halo under the record. The colour slides to the next track's colour and fades out when there is none.
+- Lyrics mode: the lyrics button now stays on after the notch collapses. While it is on and the track has synced lyrics, the idle pill shows the current line instead of title and artist (the record and level bars stay). The line rolls in like the clock digits; a line too long for the pill is split into two halves at the space nearest the middle. A glow in the album colour sits under the words and breathes with the music's level.
+- Paused for 30 minutes: the media is forgotten (the Music slide returns to the clock and date) until something plays or the track changes.
+- Ctrl+Alt+I (config `hideHotkey`) hides or shows the whole notch, same as "Hide for now".
+
+## Idle music pill, paused state
+- Pausing no longer drops the pill back to the clock: the record winds down over about a second, the bars settle flat and dim, the glow softens. Playing again spins it back up. After 30 minutes paused the pill and the Music slide return to the clock.
+- The bars take the album colour.

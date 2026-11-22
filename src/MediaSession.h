@@ -23,6 +23,7 @@ struct MediaInfo {
     uint64_t stampMs = 0;          // GetTickCount64() when posMs was valid
     uint32_t artGen = 0;           // bumps whenever the art changes
     int artW = 0, artH = 0;
+    uint32_t accent = 0;   // 0xRRGGBB dominant colour of the art for glows; 0 = none
     std::shared_ptr<const std::vector<uint8_t>> art;  // premultiplied BGRA, artW x artH
 };
 

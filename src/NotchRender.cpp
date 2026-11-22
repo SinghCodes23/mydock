@@ -70,6 +70,7 @@ bool Renderer::Init(HWND hwnd, int dpiInt) {
     if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                                    reinterpret_cast<IUnknown**>(dw_.GetAddressOf())))) { Release(); return false; }
     fLabel_.Attach(MakeFormat(13.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false));
+    fIdleL_.Attach(MakeFormat(10.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true));
     fIdleT_.Attach(MakeFormat(11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true));
     fIdleA_.Attach(MakeFormat(10.f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true));
     fLyric_.Attach(MakeFormat(13.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false));
@@ -81,7 +82,7 @@ bool Renderer::Init(HWND hwnd, int dpiInt) {
     fHdr_.Attach(MakeFormat(12.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false));
     fBtn_.Attach(MakeFormat(11.5f, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_CENTER, false));
     fTile_.Attach(MakeFormat(11.f, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_CENTER, true));
-    if (!fLabel_ || !fIdleT_ || !fIdleA_ || !fLyric_ || !fMedT_ || !fClock_ || !fTitle_ || !fSmall_ || !fRow_ || !fHdr_ || !fBtn_ || !fTile_) { Release(); return false; }
+    if (!fLabel_ || !fIdleL_ || !fIdleT_ || !fIdleA_ || !fLyric_ || !fMedT_ || !fClock_ || !fTitle_ || !fSmall_ || !fRow_ || !fHdr_ || !fBtn_ || !fTile_) { Release(); return false; }
 
     if (FAILED(dc_->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 1), &brush_))) { Release(); return false; }
 
@@ -131,7 +132,7 @@ void Renderer::Release() {
     for (auto& g : iconGeo_) g.Reset();
     iconStroke_.Reset();
     artBrush_.Reset(); artBmp_.Reset(); artGen_ = 0xFFFFFFFFu;
-    fLabel_.Reset(); fIdleT_.Reset(); fIdleA_.Reset(); fLyric_.Reset(); fMedT_.Reset(); fClock_.Reset(); fTitle_.Reset(); fSmall_.Reset(); fRow_.Reset(); fHdr_.Reset(); fBtn_.Reset(); fTile_.Reset();
+    fLabel_.Reset(); fIdleL_.Reset(); fIdleT_.Reset(); fIdleA_.Reset(); fLyric_.Reset(); fMedT_.Reset(); fClock_.Reset(); fTitle_.Reset(); fSmall_.Reset(); fRow_.Reset(); fHdr_.Reset(); fBtn_.Reset(); fTile_.Reset();
     ellipsis_.Reset(); dw_.Reset();
     effect_.Reset(); visual_.Reset(); target_.Reset(); dcomp_.Reset();
     dc_.Reset(); d2dDevice_.Reset(); d2dFactory_.Reset();
@@ -302,9 +303,23 @@ void Renderer::Draw(const Scene& s) {
             const float ma = idleA * (1.f - toastA), Lx = s.idleExt * 0.5f;
             const bool bellInline = idleBell && Lx < 20.f;  // bell shares the right end with the bars
             const float rb = bellInline ? 20.f : 0.f;
-            DrawVinyl(*s.media, Lx + 20.f, h * 0.5f, 12.5f, s.vinylDeg, ma);
             const float tx0 = Lx + 39.f, tx1 = w - Lx - 36.f - rb;
-            if (!s.media->artist.empty()) {
+            const bool lyr = s.lyricsOn && s.idleLyric && !s.idleLyric->empty();
+            if (s.accA > 0.01f) {  // the album colour: a halo under the record and a glow under the words that breathes with the music
+                const float pg = 0.45f + 0.55f * s.playA;  // paused: the glow settles
+                AccentGlow(Lx + 20.f, h * 0.5f, 30.f, 24.f, s.acc, 0.26f * s.accA * ma * pg);
+                AccentGlow((tx0 + tx1) * 0.5f, h * 0.5f, (tx1 - tx0) * 0.62f, 24.f, s.acc,
+                           (lyr ? 0.14f + 0.28f * Clamp01(s.level * 1.3f) + 0.22f * Clamp01(s.lyricPulse) : 0.06f) * s.accA * ma * pg);
+            }
+            DrawVinyl(*s.media, Lx + 20.f, h * 0.5f, 12.5f, s.vinylDeg, ma);
+            if (lyr) {  // lyrics mode: the current line rolls in, long lines split in two halves
+                const float e = 1.f - (1.f - Clamp01(s.idleLyricRoll)) * (1.f - Clamp01(s.idleLyricRoll)) * (1.f - Clamp01(s.idleLyricRoll));
+                dc_->PushAxisAlignedClip(D2D1::RectF(tx0 - 2.f, 0.f, tx1 + 2.f, h), D2D1_ANTIALIAS_MODE_ALIASED);
+                if (s.idleLyricRoll < 1.f && s.idleLyricPrev && !s.idleLyricPrev->empty())
+                    IdleLyricLine(*s.idleLyricPrev, tx0, tx1, h, -e * 9.f, ma * (1.f - e));
+                IdleLyricLine(*s.idleLyric, tx0, tx1, h, (1.f - e) * 9.f, ma * e);
+                dc_->PopAxisAlignedClip();
+            } else if (!s.media->artist.empty()) {
                 Text(s.media->title.c_str(), (UINT32)s.media->title.size(), fIdleT_.Get(), D2D1::RectF(tx0, 3.f, tx1, 18.f), White(0.95f * ma));
                 Text(s.media->artist.c_str(), (UINT32)s.media->artist.size(), fIdleA_.Get(), D2D1::RectF(tx0, 17.f, tx1, 31.f), White(0.48f * ma));
             } else {
@@ -312,9 +327,12 @@ void Renderer::Draw(const Scene& s) {
             }
             const int nb = 4;
             const float bx0 = w - Lx - 12.f - rb - (nb * 2.6f + (nb - 1) * 2.4f);
-            brush_->SetColor(White(0.85f * ma));
+            {   // the bars wear the album colour (white when there is none) and dim while paused
+                const float mixk = 0.7f * s.accA, ba = (0.35f + 0.55f * s.playA) * ma;
+                brush_->SetColor(D2D1::ColorF(1.f + (s.acc[0] - 1.f) * mixk, 1.f + (s.acc[1] - 1.f) * mixk, 1.f + (s.acc[2] - 1.f) * mixk, ba));
+            }
             for (int b = 0; b < nb; ++b) {
-                float f = 0.4f;  // no meter to read: a calm static shape
+                float f = 0.4f * (0.3f + 0.7f * s.playA);  // no meter to read: a calm static shape
                 if (s.levelOk) {
                     const float wob = 0.55f + 0.45f * std::sin(s.musicT * (6.5f + 1.9f * b) + 1.7f * b);
                     f = 0.12f + 0.88f * Clamp01(s.level * 1.25f) * wob;
@@ -528,6 +546,48 @@ bool Renderer::EnsureSpot() {
 // A strip that goes from the pill's matte black (opaque) to clear. toRight: opaque on the right edge.
 // The idle clock. Every character sits in a fixed cell (digits are all the same width), so nothing jumps; a digit that
 // changes rolls: the old one slides up and fades, the new one rises from below.
+// A soft coloured glow (an ellipse that fades to nothing). The brush is rebuilt per call: it is a few microseconds and
+// the colour changes with every track.
+void Renderer::AccentGlow(float cx, float cy, float rx, float ry, const float* c, float alpha) {
+    if (alpha <= 0.004f || !dc_) return;
+    const D2D1_GRADIENT_STOP st[3] = {{0.f, D2D1::ColorF(c[0], c[1], c[2], alpha)},
+                                      {0.5f, D2D1::ColorF(c[0], c[1], c[2], alpha * 0.36f)},
+                                      {1.f, D2D1::ColorF(c[0], c[1], c[2], 0.f)}};
+    Ptr<ID2D1GradientStopCollection> coll;
+    if (FAILED(dc_->CreateGradientStopCollection(st, 3, &coll))) return;
+    Ptr<ID2D1RadialGradientBrush> rb;
+    if (FAILED(dc_->CreateRadialGradientBrush(D2D1::RadialGradientBrushProperties(D2D1::Point2F(cx, cy), D2D1::Point2F(0.f, 0.f), rx, ry),
+                                              coll.Get(), &rb))) return;
+    dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rx, ry), rb.Get());
+}
+
+// One lyric line in the idle pill: a single line if it fits, otherwise split in two halves at the space nearest the middle.
+void Renderer::IdleLyricLine(const std::wstring& t, float x0, float x1, float h, float yOff, float a) {
+    if (t.empty() || a <= 0.01f || !dw_) return;
+    const float avail = x1 - x0;
+    auto width = [&](const std::wstring& s, IDWriteTextFormat* f) {
+        Ptr<IDWriteTextLayout> lay;
+        DWRITE_TEXT_METRICS tm{};
+        if (SUCCEEDED(dw_->CreateTextLayout(s.c_str(), (UINT32)s.size(), f, 2000.f, 30.f, &lay)) && SUCCEEDED(lay->GetMetrics(&tm)))
+            return tm.widthIncludingTrailingWhitespace;
+        return 0.f;
+    };
+    if (width(t, fIdleT_.Get()) <= avail) {
+        Text(t.c_str(), (UINT32)t.size(), fIdleT_.Get(), D2D1::RectF(x0, yOff, x1, h + yOff), White(0.97f * a));
+        return;
+    }
+    size_t cut = std::wstring::npos;
+    const size_t mid = t.size() / 2;
+    for (size_t d = 0; d <= mid && cut == std::wstring::npos; ++d) {
+        if (mid >= d && t[mid - d] == L' ') cut = mid - d;
+        else if (mid + d < t.size() && t[mid + d] == L' ') cut = mid + d;
+    }
+    const std::wstring a1 = cut == std::wstring::npos ? t.substr(0, mid) : t.substr(0, cut);
+    const std::wstring a2 = cut == std::wstring::npos ? t.substr(mid) : t.substr(cut + 1);
+    Text(a1.c_str(), (UINT32)a1.size(), fIdleL_.Get(), D2D1::RectF(x0, 2.f + yOff, x1, 17.5f + yOff), White(0.97f * a));
+    Text(a2.c_str(), (UINT32)a2.size(), fIdleL_.Get(), D2D1::RectF(x0, 16.5f + yOff, x1, 31.f + yOff), White(0.97f * a));
+}
+
 void Renderer::EnsureArt(const MediaInfo& m) {
     if (artGen_ != m.artGen || (m.art && !artBmp_)) {
         artBrush_.Reset();
@@ -596,6 +656,10 @@ static std::wstring FmtTime(int64_t ms) {
 void Renderer::DrawMusicSlide(const Scene& s, float L, float w, float a) {
     const MediaInfo& m = *s.media;
     const float pw = PlayerW(s.lyrA);  // the player column; the lyrics panel takes the rest of the pill
+    if (s.accA > 0.01f) {  // the album's colour: a wash from the art's corner and a halo behind it, kept subtle
+        AccentGlow(L + kMedArtX + kMedArtS * 0.5f, 60.f, 250.f, 150.f, s.acc, 0.17f * s.accA * a);
+        AccentGlow(L + kMedArtX + kMedArtS * 0.5f, kMedArtY + kMedArtS * 0.5f, 78.f, 70.f, s.acc, 0.34f * s.accA * a);
+    }
     const float art = kMedArtS - 8.f * Clamp01(s.lyrA);
     DrawArt(m, L + kMedArtX, kMedArtY + (kMedArtS - art) * 0.5f, art, 13.f, a);
     const float tx0 = L + kMedTextX - 6.f * Clamp01(s.lyrA), tx1 = L + pw - 48.f;  // title row: clear of the bell
