@@ -200,6 +200,14 @@ struct Scene {
     float lyrScroll = 0.f;      // fractional index of the line in the middle
     float mediaVolA = 0.f;      // volume slider open amount 0..1
     float mediaVol = 1.f;       // 0..1; negative = unknown (button dimmed)
+    float acc[3] = {0.f, 0.f, 0.f};  // album colour (0..1 rgb) for glows
+    float accA = 0.f;           // how much of it is present (eases in and out)
+    bool lyricsOn = false;      // lyrics mode: the idle pill shows the current line
+    const std::wstring* idleLyric = nullptr;      // current / previous line and the roll between them
+    const std::wstring* idleLyricPrev = nullptr;
+    float idleLyricRoll = 1.f;
+    float lyricPulse = 0.f;     // 1 right as a new line arrives, decaying
+    float playA = 1.f;          // 1 playing, 0 paused (bars and glow fade)
     float vinylDeg = 0.f;       // record rotation
     float level = 0.f;          // playing app's output level 0..1 (bars)
     bool levelOk = false;       // a meter is attached
@@ -235,6 +243,8 @@ private:
     void DrawIcon(IconKind kind, float cx, float cy, float size, D2D1_COLOR_F color, float strokeScale = 1.f,
                   float rot = 0.f, float ox = 12.f, float oy = 12.f);  // rot: radians about (ox, oy) in 24-grid units
     bool EnsureGlow();
+    void AccentGlow(float cx, float cy, float rx, float ry, const float* c, float alpha);
+    void IdleLyricLine(const std::wstring& t, float x0, float x1, float h, float yOff, float a);
     void EnsureArt(const MediaInfo& m);
     void DrawVinyl(const MediaInfo& m, float cx, float cy, float R, float deg, float a);
     void DrawArt(const MediaInfo& m, float x, float y, float size, float radius, float a);
@@ -281,7 +291,7 @@ private:
     Ptr<ID2D1LinearGradientBrush> fadeBrush_;  // fading previews at the edges of the halves and the shelf
     Ptr<ID2D1RadialGradientBrush> spotBrush_;  // white light that follows the cursor over the drop box
     Ptr<ID2D1StrokeStyle> dashStyle_[20];      // marching dashes, one style per offset step
-    Ptr<IDWriteTextFormat> fLabel_, fClock_, fLyric_, fIdleT_, fIdleA_, fMedT_, fTitle_, fSmall_, fRow_, fHdr_, fBtn_, fTile_;
+    Ptr<IDWriteTextFormat> fLabel_, fClock_, fLyric_, fIdleL_, fIdleT_, fIdleA_, fMedT_, fTitle_, fSmall_, fRow_, fHdr_, fBtn_, fTile_;
     std::unordered_map<uint32_t, IconEntry> icons_;
     std::unordered_map<uint32_t, Ptr<ID2D1Bitmap1>> appIcons_;  // notification app logos by key
     Ptr<ID2D1PathGeometry> iconGeo_[kIconKinds];  // built on first use

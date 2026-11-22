@@ -47,6 +47,31 @@ bool DecodeArt(winrt::Windows::Storage::Streams::IRandomAccessStreamWithContentT
     return SUCCEEDED(cv->CopyPixels(nullptr, kArtPx * 4, (UINT)out.size(), out.data()));
 }
 
+// A colour for glows: the average of the art weighted towards saturated, not-too-dark pixels, then lifted so it is
+// always visible against black. px is premultiplied BGRA, kArtPx x kArtPx.
+uint32_t AccentOf(const std::vector<uint8_t>& px) {
+    double r = 0, g = 0, b = 0, wsum = 0, ar = 0, ag = 0, ab = 0;
+    const size_t n = px.size() / 4;
+    for (size_t i = 0; i < n; i += 3) {  // every third pixel is plenty
+        const double pb = px[i * 4] / 255.0, pg = px[i * 4 + 1] / 255.0, pr = px[i * 4 + 2] / 255.0;
+        const double mx = std::max({pr, pg, pb}), mn = std::min({pr, pg, pb});
+        const double sat = mx > 0.0 ? (mx - mn) / mx : 0.0;
+        const double w = sat * sat * mx * mx + 0.002;
+        r += pr * w; g += pg * w; b += pb * w; wsum += w;
+        ar += pr; ag += pg; ab += pb;
+    }
+    if (wsum <= 0 || n == 0) return 0;
+    double cr = r / wsum, cg = g / wsum, cb = b / wsum;
+    if (wsum < 0.6) {  // a grey cover: fall back to its plain average, kept neutral
+        const double k = (double)(n + 2) / 3.0;
+        cr = ar / k; cg = ag / k; cb = ab / k;
+    }
+    const double mx = std::max({cr, cg, cb});
+    if (mx < 0.62 && mx > 0.001) { const double k = 0.62 / mx; cr *= k; cg *= k; cb *= k; }
+    auto q = [](double v) { return (uint32_t)std::clamp((int)(v * 255.0 + 0.5), 0, 255); };
+    return (q(cr) << 16) | (q(cg) << 8) | q(cb);
+}
+
 int64_t ToMs(winrt::Windows::Foundation::TimeSpan t) {
     return std::chrono::duration_cast<std::chrono::milliseconds>(t).count();
 }
@@ -101,6 +126,7 @@ struct MediaSession::Impl {
         n.artW = prev.artW;
         n.artH = prev.artH;
         n.artGen = prev.artGen;
+        n.accent = prev.accent;
         try {
             auto pb = cur.GetPlaybackInfo();
             n.playing = pb.PlaybackStatus() == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
@@ -136,13 +162,15 @@ struct MediaSession::Impl {
                 if (key != trackKey || (!prev.art && props)) {
                     const bool newTrack = key != trackKey;
                     trackKey = key;
-                    if (newTrack) { n.art = nullptr; n.artW = n.artH = 0; }
+                    if (newTrack) { n.art = nullptr; n.artW = n.artH = 0; }  // the old colour stays until the new art arrives, so the glow glides instead of blinking
                     try {
                         auto thumb = mp.Thumbnail();
+                        if (!thumb && newTrack) n.accent = 0;  // this track has no art at all: no colour either
                         if (thumb) {
                             auto st = thumb.OpenReadAsync().get();
                             auto px = std::make_shared<std::vector<uint8_t>>();
                             if (DecodeArt(st, *px)) {
+                                n.accent = AccentOf(*px);
                                 n.art = std::move(px);
                                 n.artW = n.artH = (int)kArtPx;
                             }
