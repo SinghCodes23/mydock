@@ -855,7 +855,7 @@ void FileShelf::AddClipText(std::wstring&& text, std::wstring&& src) {
     e.id = nextClipId_++;
     e.text = std::move(text);
     e.src = std::move(src);
-    clips_.insert(clips_.begin() + (std::ptrdiff_t)PinnedPrefix(), std::move(e));
+    clips_.insert(clips_.begin() + (std::ptrdiff_t)PinnedPrefix(), std::move(e)); ++clipEvents_;
     TrimClips();
     Changed(false);
 }
@@ -884,7 +884,7 @@ void FileShelf::OnClipImage(std::unique_ptr<ClipImageResult> r) {
         if (!c.pinned && i != PinnedPrefix()) {
             ClipEntry moved = std::move(c);
             clips_.erase(clips_.begin() + (std::ptrdiff_t)i);
-            clips_.insert(clips_.begin() + (std::ptrdiff_t)PinnedPrefix(), std::move(moved));
+            clips_.insert(clips_.begin() + (std::ptrdiff_t)PinnedPrefix(), std::move(moved)); ++clipEvents_;
             Changed(false);
         }
         return;
@@ -905,7 +905,7 @@ void FileShelf::OnClipImage(std::unique_ptr<ClipImageResult> r) {
     e.th = r->th;
     e.thumb = std::move(r->thumb);
     e.src = std::move(r->src);
-    clips_.insert(clips_.begin() + (std::ptrdiff_t)PinnedPrefix(), std::move(e));
+    clips_.insert(clips_.begin() + (std::ptrdiff_t)PinnedPrefix(), std::move(e)); ++clipEvents_;
     TrimClips();
     Changed(false);
 }

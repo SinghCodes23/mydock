@@ -16,6 +16,8 @@
 
 #include "FileShelf.h"
 #include "Icons.h"
+#include "Lyrics.h"
+#include "MediaSession.h"
 #include "Types.h"
 
 namespace mydock {
@@ -25,12 +27,44 @@ enum class DockBtn { None = -1, Zip, Snip, Clear, Select, Pause, Clip };
 // All geometry below is in DIPs. Pill-local coordinates have their origin at the pill's
 // top-left; the pill is horizontally centred inside the (fixed size) window.
 namespace layout {
-inline constexpr float kWinW = 440.f;   // window = largest pill the animation can reach
+inline constexpr float kWinW = 680.f;   // window = largest pill the animation can reach
 inline constexpr float kWinH = 190.f;
 inline constexpr float kIdleW = 150.f;
 inline constexpr float kIdleH = 34.f;
 inline constexpr float kExpW = 420.f;
 inline constexpr float kExpH = 172.f;
+inline constexpr float kCompactW = 300.f;  // the Music slide with nothing playing: just the time, the date and the icons
+inline constexpr float kCompactH = 112.f;
+// Music slide (playing) layout, in slide-local DIPs. The window uses the same numbers for hit-testing.
+// The player column is 420 wide, narrowing to 364 while the lyrics panel (276) is open beside it.
+inline constexpr float kPlayerW = 420.f, kPlayerWLyr = 364.f, kLyricsPanelW = 276.f;
+inline constexpr float kMedArtX = 22.f, kMedArtY = 18.f, kMedArtS = 64.f, kMedTextX = 100.f;
+inline constexpr float kMedBarY = 98.f, kMedCtlY = 126.f, kMedAuxY = 59.f, kMedCtlGap = 46.f;
+inline float PlayerW(float lyrA) { return kPlayerW + (kPlayerWLyr - kPlayerW) * (lyrA < 0.f ? 0.f : (lyrA > 1.f ? 1.f : lyrA)); }
+inline float MediaBarX0() { return 64.f; }
+inline float MediaBarX1(float pw) { return pw - 64.f; }
+// Slots: 0 lyrics and 6 volume sit on the artist row at the right; 1 shuffle, 2 previous, 3 play/pause, 4 next, 5 repeat
+// make the centred core row.
+inline float MediaCtlX(float pw, int i) {
+    if (i == 0) return pw - 62.f;
+    if (i == 6) return pw - 34.f;
+    return pw * 0.5f + (float)(i - 3) * kMedCtlGap;
+}
+inline float MediaCtlY(int i) { return (i == 0 || i == 6) ? kMedAuxY : kMedCtlY; }
+inline float VolX0(float pw) { return MediaCtlX(pw, 1) - 8.f; }  // the volume slider opens over the core row
+inline float VolX1(float pw) { return MediaCtlX(pw, 5) + 8.f; }
+// Lyrics panel rows (pill-local): x from the player column's edge, vertical centre and row pitch
+inline constexpr float kLyrCy = 74.f, kLyrRow = 25.f;
+inline float LyricsX0(float pw) { return pw + 16.f; }
+inline float LyricsX1(float w) { return w - 20.f; }
+// Nav icon metrics: full size on every slide, a bit smaller (and tucked in) while the pill is the compact home view.
+struct NavMetrics { float gap, size, fromBottom; };
+inline NavMetrics NavFor(float pillW) {
+    float t = (pillW - kCompactW) / (kExpW - kCompactW);
+    t = t < 0.f ? 0.f : (t > 1.f ? 1.f : t);
+    t = t * t * (3.f - 2.f * t);
+    return {23.f + 5.f * t, 12.f + 3.f * t, 17.f - 2.f * t};
+}
 inline constexpr int kTiles = 5;        // visible file tiles
 inline constexpr int kIconDip = 32;
 
@@ -137,6 +171,8 @@ struct Scene {
     const std::wstring* clockText = nullptr;  // idle pill clock "HH:MM" (nullptr = show the name)
     const std::wstring* clockPrev = nullptr;
     float clockRoll = 1.f;      // 0..1 digit roll progress
+    const std::wstring* dateText = nullptr;  // "Sunday, 22 November 2026" for the home view
+    bool homeIdle = false;      // Music slide with nothing playing: draw the big clock + date
     float contentGate = 1.f;    // 0..1: content fades in 90 ms after the pill starts to open
     float slidePos = 0.f;       // fractional index into slideTitles (scroll animation)
     const std::vector<std::wstring>* slideTitles = nullptr;
@@ -156,6 +192,25 @@ struct Scene {
     bool dnd = false;           // Do Not Disturb: orange ball instead of the corner glow
     float glow = 0.f;           // corner glow strength 0..~0.35
     float bellRot = 0.f;        // bell swing, radians
+    const MediaInfo* media = nullptr;  // now playing (null = nothing: the Music slide is the clock)
+    int64_t mediaPosMs = 0;
+    const std::vector<LyricLine>* lyrics = nullptr;
+    LyricsState lyrState = LyricsState::None;
+    float lyrA = 0.f;           // lyrics panel open amount 0..1
+    float lyrScroll = 0.f;      // fractional index of the line in the middle
+    float mediaVolA = 0.f;      // volume slider open amount 0..1
+    float mediaVol = 1.f;       // 0..1; negative = unknown (button dimmed)
+    float vinylDeg = 0.f;       // record rotation
+    float level = 0.f;          // playing app's output level 0..1 (bars)
+    bool levelOk = false;       // a meter is attached
+    float musicT = 0.f;         // seconds, for the bars' motion
+    bool musicIdle = false;     // collapsed pill while music plays: art, title, bars
+    bool hideIdle = false;      // fullscreen fade-out: draw no idle content
+    bool mini = false;          // fullscreen mini pill: just the swinging bell
+    const std::wstring* toastText = nullptr;  // short line in the widened idle pill (copied, battery)
+    float toastA = 0.f;
+    int toastIcon = 0;          // IconKind
+    bool toastWarn = false;     // orange
     float notifOpen = 0.f;      // 0..1: the notification list is sliding over the slides
     const std::vector<NotifLine>* notifs = nullptr;
     float notifScroll = 0.f;    // first visible row (fractional)
@@ -180,8 +235,13 @@ private:
     void DrawIcon(IconKind kind, float cx, float cy, float size, D2D1_COLOR_F color, float strokeScale = 1.f,
                   float rot = 0.f, float ox = 12.f, float oy = 12.f);  // rot: radians about (ox, oy) in 24-grid units
     bool EnsureGlow();
-    void DrawClock(float x0, float x1, float h, const std::wstring& cur, const std::wstring& prev, float roll, float a);
-    float clockDigitW_ = 0.f, clockColonW_ = 0.f;
+    void EnsureArt(const MediaInfo& m);
+    void DrawVinyl(const MediaInfo& m, float cx, float cy, float R, float deg, float a);
+    void DrawArt(const MediaInfo& m, float x, float y, float size, float radius, float a);
+    void DrawMusicSlide(const Scene& s, float L, float w, float a);
+    void DrawClock(float x0, float x1, float y0, float y1, const std::wstring& cur, const std::wstring& prev, float roll, float a,
+                   IDWriteTextFormat* font, float& digitW, float& colonW, float rollPx);
+    float clockDigitW_ = 0.f, clockColonW_ = 0.f, bigDigitW_ = 0.f, bigColonW_ = 0.f;
     bool EnsureSpot();
     bool EnsureFade();
     void EdgeFade(float x0, float x1, float y0, float y1, bool toRight, float a);  // matte-black fade: content melts into the pill
@@ -212,13 +272,16 @@ private:
     Ptr<IDWriteFactory> dw_;
     Ptr<IDWriteInlineObject> ellipsis_;
     Ptr<ID2D1SolidColorBrush> brush_;
+    Ptr<ID2D1Bitmap1> artBmp_;
+    Ptr<ID2D1BitmapBrush1> artBrush_;
+    uint32_t artGen_ = 0xFFFFFFFFu;
     Ptr<ID2D1Bitmap1> noise_;
     Ptr<ID2D1BitmapBrush1> noiseBrush_;
     Ptr<ID2D1RadialGradientBrush> glowBrush_;  // warm orange, centre -> clear
     Ptr<ID2D1LinearGradientBrush> fadeBrush_;  // fading previews at the edges of the halves and the shelf
     Ptr<ID2D1RadialGradientBrush> spotBrush_;  // white light that follows the cursor over the drop box
     Ptr<ID2D1StrokeStyle> dashStyle_[20];      // marching dashes, one style per offset step
-    Ptr<IDWriteTextFormat> fLabel_, fTitle_, fSmall_, fRow_, fHdr_, fBtn_, fTile_;
+    Ptr<IDWriteTextFormat> fLabel_, fClock_, fLyric_, fIdleT_, fIdleA_, fMedT_, fTitle_, fSmall_, fRow_, fHdr_, fBtn_, fTile_;
     std::unordered_map<uint32_t, IconEntry> icons_;
     std::unordered_map<uint32_t, Ptr<ID2D1Bitmap1>> appIcons_;  // notification app logos by key
     Ptr<ID2D1PathGeometry> iconGeo_[kIconKinds];  // built on first use

@@ -69,6 +69,24 @@ std::string IconData(IconKind k) {
             return "M8 5v14 M16 5v14";
         case IconKind::Play:
             return "M8 5l11 7-11 7z";
+        case IconKind::Shuffle:
+            return "M16 3h5v5 M4 20L21 3 M21 16v5h-5 M15 15l6 6 M4 4l5 5";
+        case IconKind::Repeat:
+            return "M17 2l4 4-4 4 M3 11v-1a4 4 0 0 1 4-4h14 M7 22l-4-4 4-4 M21 13v1a4 4 0 0 1-4 4H3";
+        case IconKind::Lyrics:
+            return "M3 6h18 M3 11h12 M3 16h16 M3 21h9";
+        case IconKind::Volume:
+            return "M11 5L6 9H2v6h4l5 4V5z M15.5 8.5a5 5 0 0 1 0 7 M19 5a10 10 0 0 1 0 14";
+        case IconKind::VolumeMute:
+            return "M11 5L6 9H2v6h4l5 4V5z M22 9l-6 6 M16 9l6 6";
+        case IconKind::Prev:
+            return "M7 5v14 M19 5l-10 7 10 7z";
+        case IconKind::Next:
+            return "M17 5v14 M5 5l10 7-10 7z";
+        case IconKind::Battery:
+            return RRect(2, 7, 17, 10, 2.5f) + "M21.5 10.5v3";
+        case IconKind::BatteryBolt:
+            return RRect(2, 7, 17, 10, 2.5f) + "M21.5 10.5v3 M11.5 9.5l-2.5 3.2h4.2l-2.5 3.2";
         case IconKind::Select:
             return RRect(3, 3, 18, 18, 4) + "M8 12.4l2.8 2.8L16.2 9.4";
         default:

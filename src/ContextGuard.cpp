@@ -169,6 +169,13 @@ GuardState ContextGuard::Compute() {
     const bool isMedia = ContainsNoCase(media_, exe);
     const bool isShell = (exe == L"explorer.exe");  // desktop, task view, taskbar
     const bool isListedGame = ContainsNoCase(games_, exe);
+    // A running slide show (PowerPoint's "screenClass" window, windowed or full) must never have a pill over it.
+    bool isSlideShow = false;
+    if (exe == L"powerpnt.exe") {
+        wchar_t cls[64] = {};
+        GetClassNameW(fg, cls, (int)std::size(cls));
+        isSlideShow = wcscmp(cls, L"screenClass") == 0;
+    }
 
     // "Covers the whole monitor" test. Maximised normal windows keep WS_CAPTION and leave the
     // taskbar visible, so they never qualify; borderless/exclusive fullscreen windows do.
@@ -194,7 +201,10 @@ GuardState ContextGuard::Compute() {
     const bool d3dFullscreen = quns == QUNS_RUNNING_D3D_FULL_SCREEN && !isBrowser && !isMedia && !isShell;
     const bool unlistedFullscreenApp = covers && !isBrowser && !isMedia;
 
-    if (gameDormantMode_ && (isListedGame || d3dFullscreen || unlistedFullscreenApp)) {
+    if (isSlideShow || quns == QUNS_PRESENTATION_MODE) {
+        out.mode = ContextMode::Dormant;
+        out.dnd = true;
+    } else if (gameDormantMode_ && (isListedGame || d3dFullscreen || unlistedFullscreenApp)) {
         out.mode = ContextMode::Dormant;
         out.dnd = true;  // notifications are always suppressed while dormant
     } else if (covers && (isBrowser || isMedia)) {

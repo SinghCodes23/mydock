@@ -37,13 +37,16 @@ add_executable(mydock WIN32
   src/ContextGuard.cpp
   src/DropTarget.cpp
   src/FileShelf.cpp
+  src/MediaSession.cpp
+  src/AppVolume.cpp
+  src/Lyrics.cpp
   src/third_party/miniz.c)
 
 target_link_libraries(mydock PRIVATE
   mydock_common
   d2d1 dwrite d3d11 dxgi dcomp dwmapi
   windowscodecs shlwapi shcore
-  user32 gdi32 ole32 shell32 uuid advapi32)
+  user32 gdi32 ole32 shell32 uuid advapi32 winhttp windowsapp)
 
 set_target_properties(mydock PROPERTIES OUTPUT_NAME "mydock")
 

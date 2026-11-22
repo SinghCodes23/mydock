@@ -107,6 +107,7 @@ public:
 
     // ---- clipboard history (pinned first, then newest first)
     const std::vector<ClipEntry>& Clips() const { return clips_; }
+    uint32_t ClipEvents() const { return clipEvents_; }
     void ClearClips();                 // everything except pinned entries
     bool CopyClip(size_t i);           // puts the entry back on the clipboard (text, or image as DIB + PNG)
     bool TogglePin(size_t i);          // false when the pin limit is reached
@@ -155,6 +156,7 @@ private:
 
     std::vector<ClipEntry> clips_;
     uint32_t nextClipId_ = 1;
+    uint32_t clipEvents_ = 0;  // bumped whenever something is copied into the history (drives the copy toast)
     uint32_t clipSeq_ = 0;
     int imgJobs_ = 0;
     bool paused_ = false;

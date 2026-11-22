@@ -14,6 +14,10 @@
 #include "Config.h"
 #include "DropTarget.h"
 #include "FileShelf.h"
+#include "AppVolume.h"
+#include "Icons.h"
+#include "Lyrics.h"
+#include "MediaSession.h"
 #include "NotchRender.h"
 #include "Types.h"
 
@@ -81,6 +85,9 @@ private:
     // state machine
     // The clipboard slide: [Clipboard] [Split] [Shelf] views, left of Music.
     int ClipSlide() const;       // index of the clipboard slide, -1 when absent
+    bool HomeIdle() const;
+    float ExpandedW() const;
+    float ExpandedH() const;
     int HomeSlide() const;       // the slide the notch opens on (first one that is not the clipboard)
     bool OnClipSlide() const { return ClipSlide() >= 0 && slideIndex_ == ClipSlide(); }
     void GoTo(int slide, int view);
@@ -172,8 +179,63 @@ private:
     void SetUserHidden(bool hide);
     void SetDnd(unsigned long long ms);  // 0 = until turned off
     void ClearDnd();
-    std::wstring clockText_, clockPrev_;
+    std::wstring clockText_, clockPrev_, dateText_;
     float clockT0_ = -10.f;
+    // toasts: a short line in the widened idle pill (copied, battery); and the fullscreen mini pill
+    std::wstring toastText_;
+    IconKind toastIcon_ = IconKind::Copy;
+    bool toastWarn_ = false;
+    float toastT0_ = -100.f, toastDur_ = 2.2f;
+    bool toastWide_ = false;
+    uint32_t seenClipEvents_ = 0;
+    bool batInit_ = false, batAc_ = false, batWarn20_ = false, batWarn10_ = false, batFullShown_ = false;
+    int batPct_ = -1;
+    void ShowToast(const std::wstring& text, IconKind icon, bool warn, float dur);
+    bool ToastWanted() const;
+    float ToastAlpha() const;
+    // now playing
+    MediaSession media_;
+    MediaInfo mi_;
+    bool mediaTimer_ = false;
+    // lyrics panel (opens to the right of the player)
+    // idle music pill: record spin + level bars tick at ~30 fps, and only while that pill is on screen
+    AppMeter meter_;
+    bool vinylTimer_ = false;
+    float level_ = 0.f;
+    int meterTicks_ = 0;
+    void UpdateVinylTimer();
+    bool lyricsOpen_ = false;
+    float lyrAnim_ = 0.f, lyrScroll_ = 0.f;
+    int lyrIdx_ = 0;
+    LyricsState lyrState_ = LyricsState::None;
+    std::vector<LyricLine> lyrLines_;
+    uint64_t lyrGen_ = 0;
+    std::wstring lyrKey_;   // "artist|title" the current lyrics belong to
+    UINT mediaTimerMs_ = 0;
+    void ToggleLyrics();
+    void RequestLyrics();
+    void UpdateLyricsIdx();
+    bool volOpen_ = false, volDrag_ = false;  // the volume slider over the control row
+    float volAnim_ = 0.f, volume_ = -1.f;      // volume_: 0..1 of the playing app, -1 unknown
+    int64_t volSetMs_ = 0;
+    void RefreshVolume();
+    void ToggleVolume();
+    void SetVolumeAt(int x);
+    bool seekDrag_ = false;     // dragging the progress bar
+    int64_t seekPosMs_ = 0;
+    void SeekTo(int x);         // while dragging: follow the cursor
+    void EndSeek(bool commit);
+    bool MediaActive() const { return mi_.active && !mi_.title.empty(); }
+    bool MusicIdle() const;
+    int64_t MediaPosMs() const;
+    int MediaHit(int x, int y, float* frac) const;  // 1 prev, 2 play/pause, 3 next, 4 seek bar (frac), 0 none
+    void OnMediaChanged();
+    void UpdateMediaTimer();
+    bool MiniWanted() const;
+    bool MiniShown() const { return MiniWanted() || miniHold_; }  // stays through the fade-out so the pill doesn't pop back to full width
+    bool miniHold_ = false;    // fullscreen video: a tiny pill with a swinging bell for a new notification
+    void OnPower();
+    void CheckCopyToast(uint32_t before);
     UINT taskbarMsg_ = 0;
     HICON trayIconH_ = nullptr;
     bool trayAdded_ = false;

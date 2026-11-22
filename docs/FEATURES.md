@@ -172,3 +172,35 @@ The Windows menu kept drawing its light 1 px frame and square corners. All right
 - **Hide for now**: in the tray menu and the notch menu. The window hides and the renderer is released, like when a game is in front, until you show it from the tray icon.
 - **Do Not Disturb timers**: 30 minutes, 1 hour, until tomorrow (08:00) or until turned off; the menu shows "until HH:MM" while one runs. One timer per DND, no polling.
 - The popup menu now also closes on a click anywhere else, even outside our windows (mouse hook while it is open).
+
+## Home view (compact notch)
+- The Music slide with nothing playing opens a small notch (300x112): big time with the digit roll, day and date, the nav icons, and the bell top-right as on every slide.
+- Other slides still open at full size; moving between them springs the notch between the two sizes. The notification list also grows it to full size while open.
+- Phase 3 turns the compact view off while media plays (the Music slide becomes full size).
+
+## Pill states, part 2
+- Toasts: the idle pill widens and shows an icon plus a short line, then settles back (no polling, one timer per toast). Suppressed during Do Not Disturb, a notification preview and fullscreen video.
+  - "Copied" whenever something new lands in the clipboard history (not for our own pastes, not while paused).
+  - Battery (from WM_POWERBROADCAST): "Charging 54%", "On battery 54%", "Fully charged", and orange "Battery 20%" / "Battery 10%" once each per discharge.
+- Fullscreen video / browser: a new notification shows a tiny 52 px pill with only the bell swinging at full amplitude for 4 s, then it fades away. The top strip still opens the notch.
+- PowerPoint: a running slide show (window class `screenClass`, even windowed) or Windows presentation mode puts the notch dormant like a game.
+
+## Now playing (Phase 3, part 1)
+- `MediaSession` (C++/WinRT on its own thread, `GlobalSystemMediaTransportControlsSessionManager`) follows whatever Windows reports as the current media session: Spotify, browsers, anything. Title, artist, play state, position, controls and album art; no polling. One posted message (`WM_MEDIA`) wakes the UI.
+- Album art is cropped to a centred square and scaled to 128x128 by WIC on receipt (64 KB); the previous art is dropped when the track changes.
+- Music slide while something plays: full size, art + title + artist, progress bar (click to seek), prev / play-pause / next. With nothing playing it is the compact clock and date view.
+- Collapsed pill while music plays: art left, title, level bars right (static for now; the live meter comes with Core Audio next). Not shown in fullscreen video. A toast or the mini bell takes over while they show.
+- The progress bar redraws on a 500 ms timer that only runs while the playing Music slide is on screen.
+
+## Music slide, round 2
+- Progress bar: press jumps, drag scrubs, the player is told on release. The bar keeps its length across a seek.
+- Control row (7 slots): lyrics (next step, dim for now) | shuffle, previous, play/pause, next, repeat | volume.
+  - Shuffle and repeat use the system media session (`TryChangeShuffleActiveAsync` / `TryChangeAutoRepeatModeAsync`), so they work wherever the player supports them and are dimmed where it doesn't. Repeat cycles off, list, one (shows a 1).
+  - Volume controls only the playing app (matched by exe name through Core Audio sessions, `AppVolume.cpp`). The slider opens over the middle five buttons; press sets, drag adjusts. The system volume is for the planned system slide. Read on open and on track change, never polled.
+
+## Music slide, round 3: compact controls, lyrics, vinyl idle pill
+- Controls: core row is shuffle, previous, play/pause, next, repeat (tight, centred). Lyrics and volume are small icons on the artist row at the right.
+- Lyrics (`Lyrics.cpp`, lrclib.net over WinHTTP): the lyrics button widens the pill to the right (player column 420 to 364, panel 276, pill 640). Lyrics are fetched only when the panel is opened, for that track only (exact match by artist, title and length, then a search taking the closest-length synced result). The current line is bright and a little larger, neighbours fade, the list glides as the song plays, and clicking a line seeks the song there. Messages for loading, no lyrics, and unsynced-only tracks. Closes when you leave the slide or the notch collapses.
+- Window is now 680 wide (the pill is still clipped by its region, so nothing outside it is hit).
+- Idle music pill (collapsed, playing): a record turning at 33 1/3 rpm with the album art as its label, title over artist, and four level bars driven by the app's real output level (`IAudioMeterInformation`). A fixed 246 wide; toasts stay inside it, and a notification preview puts its logo and the bell in the growth zones either side. The 30 fps timer runs only while that pill is on screen and stops when music pauses or the pill hides.
+- Shelf nav icon is drawn filled and bright while files are staged (the idle music pill has no room for the shelf badge).

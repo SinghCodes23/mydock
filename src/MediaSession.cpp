@@ -1,0 +1,282 @@
+#include "MediaSession.h"
+
+#include <shcore.h>
+#include <wincodec.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Media.Control.h>
+#include <winrt/Windows.Media.h>
+#include <winrt/Windows.Storage.Streams.h>
+#include <winrt/base.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <mutex>
+#include <thread>
+
+using namespace winrt::Windows::Media::Control;
+
+namespace {
+constexpr UINT kArtPx = 128;  // album art is kept at 128x128 (64 KB) and drawn at about 56-60 DIPs
+
+// Decode the thumbnail stream, crop it to a centred square and scale to kArtPx. Returns false on any failure.
+bool DecodeArt(winrt::Windows::Storage::Streams::IRandomAccessStreamWithContentType const& stream,
+               std::vector<uint8_t>& out) {
+    winrt::com_ptr<IStream> is;
+    if (FAILED(CreateStreamOverRandomAccessStream(winrt::get_unknown(stream), IID_PPV_ARGS(is.put())))) return false;
+    winrt::com_ptr<IWICImagingFactory> f;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(f.put())))) return false;
+    winrt::com_ptr<IWICBitmapDecoder> dec;
+    if (FAILED(f->CreateDecoderFromStream(is.get(), nullptr, WICDecodeMetadataCacheOnDemand, dec.put()))) return false;
+    winrt::com_ptr<IWICBitmapFrameDecode> fr;
+    if (FAILED(dec->GetFrame(0, fr.put()))) return false;
+    UINT w = 0, h = 0;
+    if (FAILED(fr->GetSize(&w, &h)) || w == 0 || h == 0) return false;
+    const UINT side = std::min(w, h);
+    WICRect rc{(INT)((w - side) / 2), (INT)((h - side) / 2), (INT)side, (INT)side};
+    winrt::com_ptr<IWICBitmapClipper> clip;
+    if (FAILED(f->CreateBitmapClipper(clip.put())) || FAILED(clip->Initialize(fr.get(), &rc))) return false;
+    winrt::com_ptr<IWICBitmapScaler> sc;
+    if (FAILED(f->CreateBitmapScaler(sc.put())) ||
+        FAILED(sc->Initialize(clip.get(), kArtPx, kArtPx, WICBitmapInterpolationModeFant))) return false;
+    winrt::com_ptr<IWICFormatConverter> cv;
+    if (FAILED(f->CreateFormatConverter(cv.put())) ||
+        FAILED(cv->Initialize(sc.get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0.0,
+                              WICBitmapPaletteTypeCustom))) return false;
+    out.resize((size_t)kArtPx * kArtPx * 4);
+    return SUCCEEDED(cv->CopyPixels(nullptr, kArtPx * 4, (UINT)out.size(), out.data()));
+}
+
+int64_t ToMs(winrt::Windows::Foundation::TimeSpan t) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(t).count();
+}
+}  // namespace
+
+struct MediaSession::Impl {
+    HWND owner = nullptr;
+    std::thread th;
+    HANDLE stopEv = nullptr;
+    std::mutex work;           // serialises session changes and refreshes
+    std::mutex ctlMu;          // guards `ctl`, so a button press never waits for a slow refresh
+    GlobalSystemMediaTransportControlsSession ctl{nullptr};  // copy of `cur` for the transport buttons
+    mutable std::mutex mu;     // guards `info`
+    MediaInfo info;
+    std::atomic<bool> pending{false};
+    std::atomic<int> stage{0};         // 0 starting, 1 manager ok, 2 session found, 3 no session, 9 thread ended
+    std::atomic<int32_t> lastHr{0};    // last WinRT error
+    std::atomic<int> refreshes{0};
+    GlobalSystemMediaTransportControlsSessionManager mgr{nullptr};
+    GlobalSystemMediaTransportControlsSession cur{nullptr};
+    winrt::event_token tkSess{}, tkProps{}, tkPlay{}, tkTime{};
+    std::wstring trackKey;
+
+    GlobalSystemMediaTransportControlsSession Ctl() {
+        std::lock_guard<std::mutex> g(ctlMu);
+        return ctl;
+    }
+
+    void Publish(MediaInfo&& n) {
+        {
+            std::lock_guard<std::mutex> g(mu);
+            info = std::move(n);
+        }
+        if (owner && !pending.exchange(true)) PostMessageW(owner, WM_MEDIA, 0, 0);
+    }
+
+    void RefreshLocked(bool props) {
+        ++refreshes;
+        MediaInfo prev;
+        {
+            std::lock_guard<std::mutex> g(mu);
+            prev = info;
+        }
+        MediaInfo n;
+        if (!cur) {
+            trackKey.clear();
+            n.artGen = prev.artGen + (prev.art ? 1 : 0);
+            Publish(std::move(n));
+            return;
+        }
+        n.art = prev.art;
+        n.artW = prev.artW;
+        n.artH = prev.artH;
+        n.artGen = prev.artGen;
+        try {
+            auto pb = cur.GetPlaybackInfo();
+            n.playing = pb.PlaybackStatus() == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+            auto c = pb.Controls();
+            n.canPlay = c.IsPlayEnabled() || c.IsPauseEnabled();
+            n.canNext = c.IsNextEnabled();
+            n.canPrev = c.IsPreviousEnabled();
+            n.canShuffle = c.IsShuffleEnabled();
+            n.canRepeat = c.IsRepeatEnabled();
+            if (auto sh = pb.IsShuffleActive()) n.shuffle = sh.Value();
+            if (auto rp = pb.AutoRepeatMode()) {
+                const auto mode = rp.Value();
+                n.repeat = mode == winrt::Windows::Media::MediaPlaybackAutoRepeatMode::Track ? 1
+                         : mode == winrt::Windows::Media::MediaPlaybackAutoRepeatMode::List ? 2 : 0;
+            }
+            n.srcApp = cur.SourceAppUserModelId().c_str();
+            auto tl = cur.GetTimelineProperties();
+            n.durMs = std::max<int64_t>(0, ToMs(tl.EndTime()) - ToMs(tl.StartTime()));
+            n.posMs = std::max<int64_t>(0, ToMs(tl.Position()) - ToMs(tl.StartTime()));
+            if (n.durMs <= 0 && !props && prev.active) n.durMs = prev.durMs;  // a seek can briefly report no length: keep the bar
+            if (n.playing) {  // Position is a snapshot taken at LastUpdatedTime
+                const int64_t age = ToMs(winrt::clock::now() - tl.LastUpdatedTime());
+                if (age > 0 && age < 6 * 3600 * 1000) n.posMs += age;
+            }
+            if (n.durMs > 0) n.posMs = std::min(n.posMs, n.durMs);
+            n.stampMs = GetTickCount64();
+
+            if (props || prev.title.empty()) {
+                auto mp = cur.TryGetMediaPropertiesAsync().get();
+                n.title = mp.Title().c_str();
+                n.artist = mp.Artist().c_str();
+                const std::wstring key = n.title + L"\x1f" + n.artist + L"\x1f" + std::wstring(mp.AlbumTitle().c_str());
+                if (key != trackKey || (!prev.art && props)) {
+                    const bool newTrack = key != trackKey;
+                    trackKey = key;
+                    if (newTrack) { n.art = nullptr; n.artW = n.artH = 0; }
+                    try {
+                        auto thumb = mp.Thumbnail();
+                        if (thumb) {
+                            auto st = thumb.OpenReadAsync().get();
+                            auto px = std::make_shared<std::vector<uint8_t>>();
+                            if (DecodeArt(st, *px)) {
+                                n.art = std::move(px);
+                                n.artW = n.artH = (int)kArtPx;
+                            }
+                        }
+                    } catch (winrt::hresult_error const&) {}
+                    if (newTrack || n.art) n.artGen = prev.artGen + 1;
+                }
+            } else {
+                n.title = prev.title;
+                n.artist = prev.artist;
+            }
+            n.active = !n.title.empty();
+        } catch (winrt::hresult_error const& e) {
+            lastHr = (int32_t)e.code().value;
+            n.active = false;
+        }
+        Publish(std::move(n));
+    }
+
+    void Refresh(bool props) {
+        std::lock_guard<std::mutex> g(work);
+        RefreshLocked(props);
+    }
+
+    void Attach() {
+        std::lock_guard<std::mutex> g(work);
+        try {
+            if (cur) {
+                cur.MediaPropertiesChanged(tkProps);
+                cur.PlaybackInfoChanged(tkPlay);
+                cur.TimelinePropertiesChanged(tkTime);
+            }
+        } catch (winrt::hresult_error const&) {}
+        cur = nullptr;
+        try {
+            cur = mgr.GetCurrentSession();
+            stage = cur ? 2 : 3;
+            if (cur) {
+                tkProps = cur.MediaPropertiesChanged([this](auto&&, auto&&) { Refresh(true); });
+                tkPlay = cur.PlaybackInfoChanged([this](auto&&, auto&&) { Refresh(false); });
+                tkTime = cur.TimelinePropertiesChanged([this](auto&&, auto&&) { Refresh(false); });
+            }
+        } catch (winrt::hresult_error const& e) {
+            lastHr = (int32_t)e.code().value;
+            cur = nullptr;
+        }
+        {
+            std::lock_guard<std::mutex> cg(ctlMu);
+            ctl = cur;
+        }
+        trackKey.clear();
+        RefreshLocked(true);
+    }
+
+    void Run() {
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        try {
+            mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
+            stage = 1;
+            tkSess = mgr.CurrentSessionChanged([this](auto&&, auto&&) { Attach(); });
+            Attach();
+            WaitForSingleObject(stopEv, INFINITE);
+            std::lock_guard<std::mutex> g(work);
+            try {
+                if (cur) {
+                    cur.MediaPropertiesChanged(tkProps);
+                    cur.PlaybackInfoChanged(tkPlay);
+                    cur.TimelinePropertiesChanged(tkTime);
+                }
+                mgr.CurrentSessionChanged(tkSess);
+            } catch (winrt::hresult_error const&) {}
+            cur = nullptr;
+            mgr = nullptr;
+        } catch (winrt::hresult_error const& e) {
+            lastHr = (int32_t)e.code().value;
+        }
+        stage = 9;
+        winrt::uninit_apartment();
+    }
+};
+
+MediaSession::MediaSession() : p_(new Impl) {}
+MediaSession::~MediaSession() { Stop(); }
+
+void MediaSession::Start(HWND owner) {
+    if (p_->th.joinable()) return;
+    p_->owner = owner;
+    p_->stopEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    p_->th = std::thread([this] { p_->Run(); });
+}
+
+void MediaSession::Stop() {
+    if (!p_->th.joinable()) return;
+    p_->owner = nullptr;
+    SetEvent(p_->stopEv);
+    p_->th.join();
+    CloseHandle(p_->stopEv);
+    p_->stopEv = nullptr;
+}
+
+std::wstring MediaSession::Debug() const {
+    wchar_t b[64];
+    swprintf_s(b, L"media s%d r%d e%08X", p_->stage.load(), p_->refreshes.load(), (unsigned)p_->lastHr.load());
+    return b;
+}
+
+MediaInfo MediaSession::Get() {
+    p_->pending = false;
+    std::lock_guard<std::mutex> g(p_->mu);
+    return p_->info;
+}
+
+void MediaSession::PlayPause() {
+    auto c = p_->Ctl();
+    try { if (c) (void)c.TryTogglePlayPauseAsync(); } catch (winrt::hresult_error const&) {}
+}
+void MediaSession::Next() {
+    auto c = p_->Ctl();
+    try { if (c) (void)c.TrySkipNextAsync(); } catch (winrt::hresult_error const&) {}
+}
+void MediaSession::Prev() {
+    auto c = p_->Ctl();
+    try { if (c) (void)c.TrySkipPreviousAsync(); } catch (winrt::hresult_error const&) {}
+}
+void MediaSession::SetShuffle(bool on) {
+    auto c = p_->Ctl();
+    try { if (c) (void)c.TryChangeShuffleActiveAsync(on); } catch (winrt::hresult_error const&) {}
+}
+void MediaSession::SetRepeat(int mode) {
+    auto c = p_->Ctl();
+    using M = winrt::Windows::Media::MediaPlaybackAutoRepeatMode;
+    try { if (c) (void)c.TryChangeAutoRepeatModeAsync(mode == 1 ? M::Track : mode == 2 ? M::List : M::None); } catch (winrt::hresult_error const&) {}
+}
+void MediaSession::SeekMs(int64_t ms) {
+    auto c = p_->Ctl();
+    try { if (c) (void)c.TryChangePlaybackPositionAsync(ms * 10000); } catch (winrt::hresult_error const&) {}
+}
