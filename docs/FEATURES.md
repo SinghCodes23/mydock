@@ -214,3 +214,38 @@ The Windows menu kept drawing its light 1 px frame and square corners. All right
 ## Idle music pill, paused state
 - Pausing no longer drops the pill back to the clock: the record winds down over about a second, the bars settle flat and dim, the glow softens. Playing again spins it back up. After 30 minutes paused the pill and the Music slide return to the clock.
 - The bars take the album colour.
+
+## Round 4: polish and fixes
+- **Idle pill bug**: collapsed/expanded is now decided by pill height, not width, so a wide music/lyrics idle pill no longer draws nav icons when the track changes from outside the notch.
+- **Snip cancel**: "Waiting for your screenshot…" clears when you press Esc, when the capture overlay closes with no image, or after 45 s.
+- **Ctrl+Alt+I** (and the tray click / menu): the pill tucks and fades out, then the window is released; showing it grows it back in.
+- **Lyrics idle width** follows each line (276–346 px, 6 px hysteresis); longer lines still split in two.
+- **Track change**: the old title/artist roll up and out, the new ones roll in, the record flicks faster and the album glow pulses once in the new colour.
+- **Paused**: a small pause glyph sits over the record's centre.
+
+## Round 5: title click and mic
+- **Click the song title** on the Music slide: the playing app's window comes forward (a browser picks the window whose title contains the track) and the notch collapses.
+- **Mic dot**: green while an app is capturing the default mic, red when that mic is muted. Polled every 2.5 s, and only while the notch is awake. Click the dot to mute or unmute. On the music pill it sits on the record's upper-right edge.
+
+## Round 6: mute switch, shelf drops, timer
+- **Volume slider** has a speaker switch at its left end: tap to mute (slider drops to 0), tap again to return to the volume you had.
+- **Shelf takes anything**: files from mail, browsers, Office and chat apps (virtual files) are saved to a temp folder and staged; the shelf deletes them when removed.
+- **Snip**: cancel is detected from the capture UI closing; a second click on the scissors also cancels.
+- **Clock & Timer slide**: Timer / Stopwatch switch, big digits, presets (5/10/25/45 m), +1 min, Reset, play/pause. The countdown shows on the plain idle pill; finishing plays a sound, a toast and a glow pulse.
+
+## Round 7: timer, finished properly
+- **Type a time**: click the digits on the Clock & Timer slide (timer mode, not running), type digits like a microwave (1 5 0 0 = 15:00, 9 0 = 1:30 = type 130), Enter sets it, Esc cancels, any click sets it.
+- **Idle pill mark**: a small hourglass (timer) or stopwatch icon shows while one is running or paused. On the plain pill it sits with the countdown; on the music pill it sits beside the bars. Tap it to open the Clock & Timer slide.
+- **Time's up**: the music pauses; the idle pill switches to a shaking hourglass, "Time's up" and the seconds since (+1s, +2s, ...). Tap the pill, or press Reset / play on the slide, to dismiss. It stops by itself after 5 minutes.
+- **Nav icon**: the clock icon is drawn filled while a timer or stopwatch is active (and, like every icon, glows while its slide is open).
+
+## Round 8: track change magic trick, lyrics hotkey
+- **Idle track change**: back to the earlier look (old title/artist roll up and out, new roll in from below). The record whirls at about 3 turns a second and swaps its label (old album art to new) while it blurs, then settles back to its normal speed. The glow pulses in the new colour.
+- **Stopwatch mark** is a little bigger than the hourglass so the two are easy to tell apart.
+- **Ctrl+Alt+L** turns lyrics on / off (config key `lyricsHotkey`), with a small "Lyrics on / off" toast.
+
+## Round 9: expanded track change
+- **Music slide**: the cover flips like a card and the new cover is on its back; the title and artist rise out and in; the album glow pulses. Plays whenever the cover or track changes while the slide is open.
+
+## Round 10: Copied toast
+- Badge pops with a slight overshoot, the tick draws itself, a ring of light blooms outward, "Copied" slides in, then a grey peek of what was copied (or "Image WxH"). Tinted with the album colour while music plays.

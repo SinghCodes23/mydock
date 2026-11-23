@@ -36,6 +36,8 @@ enum class IconKind {
     VolumeMute,
     Next,
     BatteryBolt,
+    Hourglass,
+    Stopwatch,
     Count
 };
 

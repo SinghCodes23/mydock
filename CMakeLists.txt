@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(mydock LANGUAGES C CXX)
+project(mydock LANGUAGES C CXX RC)
 
 if(NOT MSVC)
   message(FATAL_ERROR "mydock targets MSVC + Windows SDK (Windows 10 2004+/Windows 11).")
@@ -52,3 +52,8 @@ set_target_properties(mydock PROPERTIES OUTPUT_NAME "mydock")
 
 # miniz is third-party C: no warnings noise
 set_source_files_properties(src/third_party/miniz.c PROPERTIES COMPILE_OPTIONS "/W0")
+
+# Throw-away spike: can a sparse-package identity read other apps' notifications? (see spike/notiflistener/README.md)
+add_executable(notiflistener spike/notiflistener/main.cpp spike/notiflistener/notiflistener.rc)
+target_link_libraries(notiflistener PRIVATE windowsapp ole32 user32)
+target_link_options(notiflistener PRIVATE /MANIFEST:NO)

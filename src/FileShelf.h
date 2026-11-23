@@ -16,6 +16,7 @@ inline constexpr UINT WM_SHELF_CLIPIMG = WM_APP + 13;   // lParam = new ClipImag
 // Timer ids owned by the shelf (the window forwards WM_TIMER with these ids).
 inline constexpr UINT_PTR IDT_SHELF_SNIP = 101;
 inline constexpr UINT_PTR IDT_SHELF_CLEANUP = 102;
+inline constexpr UINT_PTR IDT_SHELF_SNIPPOLL = 103;
 
 struct ShelfItem {
     uint32_t id = 0;
@@ -104,6 +105,7 @@ public:
     // ---- screen snip
     bool SnipArmed() const { return snipArmed_; }
     void StartSnip();
+    void CancelSnip() { DisarmSnip(); Changed(false); }
 
     // ---- clipboard history (pinned first, then newest first)
     const std::vector<ClipEntry>& Clips() const { return clips_; }
@@ -151,6 +153,11 @@ private:
 
     bool snipArmed_ = false;
     ULONGLONG snipUntil_ = 0;
+    ULONGLONG snipStart_ = 0;
+    ULONGLONG snipGoneAt_ = 0;
+    bool snipSeen_ = false;
+    HWND snipFg0_ = nullptr;      // foreground window before the capture started
+    bool snipFgMoved_ = false;    // the capture UI took the foreground
     std::wstring pendingSnipPng_;
     std::shared_ptr<SnipWatch> watch_;
 

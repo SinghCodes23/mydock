@@ -41,13 +41,15 @@ PR by writing `Fixes #12` in the PR description.
 - [ ] MediaLyrics: GSMTC session, metadata, play / pause / next / prev, seek
 - [ ] Album art to 64x64 via WIC
 - [ ] Equalizer bars from `IAudioMeterInformation`
-- [ ] Click song title -> source app to foreground
+- [x] Click song title -> source app to foreground
 - [ ] LRCLIB synced lyrics (WinHTTP), ticker on the minimized pill
 - [ ] AudioControl: mic mute, live mic dot, output switcher, volume
 
 ## Phase 4
 - [ ] QuickLauncher (`Alt+Space`)
-- [ ] Timer, stopwatch, pomodoro (+ Focus Assist toggle)
+- [x] Timer and stopwatch (Clock & Timer slide)
+- [ ] Pomodoro (+ Focus Assist toggle)
+- [x] Timer mark on the music idle pill
 - [ ] Windows / Phone Link notification banners
 
 ## Phase 5
@@ -60,3 +62,24 @@ PR by writing `Fixes #12` in the PR description.
 - [ ] Tray icon or a "Quit" in the control app (right-click menu is the only exit today)
 - [ ] Start with Windows option
 - [ ] Installer / release zip built by GitHub Actions
+
+## Idle pill: direct control (later)
+- [ ] Middle-click on the idle music pill toggles play/pause
+- [ ] Mouse wheel over the idle pill adjusts the playing app's volume; the level bars briefly show the volume
+- [ ] Hover-to-expand on the desktop pill (works only on the browser strip today)
+- [ ] "Next up" peek on the idle pill
+
+## Priority rules for the idle pill (design agreed, not built)
+One arbiter decides who owns the pill. Order, highest first:
+1. Timer alert, alarms, critical battery
+2. Notification banners (not in Do Not Disturb)
+3. Toasts (Copied, battery info)
+4. Song-change slide
+5. Lyric line changes
+
+- [ ] A higher item interrupts a lower one; the lower one jumps to its finished state (the new song just appears)
+- [ ] Notifications that arrive during an alert wait their turn and stay in the bell list
+- [ ] Trivial toasts ("Copied") are dropped under a banner; important ones (battery) queue and show afterwards; repeats refresh instead of stacking
+- [ ] Nothing interrupts the user's own action (dragging a file, typing a time)
+- [ ] A notification during a song change waits for the slide (under a second)
+- [ ] Premium "Copied" toast (see discussion)
