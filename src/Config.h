@@ -30,6 +30,7 @@ struct Config {
     std::wstring launcherHotkey = L"Alt+Space";
     std::wstring micMuteHotkey = L"Ctrl+Alt+M";
     std::wstring hideHotkey = L"Ctrl+Alt+I";       // hides / shows the whole notch
+    std::wstring lyricsHotkey = L"Ctrl+Alt+L";     // lyrics on / off
     std::wstring clipboardHotkey = L"Ctrl+Alt+V";  // opens the clipboard slide
     std::vector<std::wstring> clipExcludeExes;      // lowercase file names: copies from these apps are never recorded
 

@@ -23,3 +23,17 @@ jobs:
           name: mydock-windows-x64
           path: build/Release/mydock.exe
           if-no-files-found: error
+
+      - name: Stage notification spike
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory spike-out | Out-Null
+          Copy-Item build/Release/notiflistener.exe spike-out/
+          Copy-Item spike/notiflistener/AppxManifest.xml, spike/notiflistener/register.ps1, spike/notiflistener/README.md spike-out/
+
+      - name: Upload notification spike
+        uses: actions/upload-artifact@v4
+        with:
+          name: notiflistener-windows-x64
+          path: spike-out
+          if-no-files-found: error

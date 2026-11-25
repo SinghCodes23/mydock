@@ -1,6 +1,11 @@
 #include "DropTarget.h"
 
 #include <shellapi.h>
+#include <shlobj.h>
+#include <shlwapi.h>
+#include <wrl/client.h>
+
+#include <string>
 #include <windowsx.h>
 
 namespace mydock {
@@ -76,7 +81,65 @@ private:
     }
     static bool HasFiles(IDataObject* d) {
         FORMATETC f{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
-        return d && d->QueryGetData(&f) == S_OK;
+        if (d && d->QueryGetData(&f) == S_OK) return true;
+        FORMATETC v{(CLIPFORMAT)RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+        return d && d->QueryGetData(&v) == S_OK;  // virtual files: mail attachments, browser downloads, Office, chat apps
+    }
+    // Apps that have no file on disk hand over a descriptor list plus the bytes. Save each one into a temp
+    // folder so the shelf can treat it like any other file.
+    static std::vector<std::wstring> ExtractVirtual(IDataObject* d) {
+        std::vector<std::wstring> out;
+        static const UINT fmtDesc = RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW);
+        static const UINT fmtData = RegisterClipboardFormatW(CFSTR_FILECONTENTS);
+        FORMATETC f{(CLIPFORMAT)fmtDesc, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+        STGMEDIUM stg{};
+        if (!d || FAILED(d->GetData(&f, &stg))) return out;
+        std::vector<std::wstring> names;
+        if (auto* g = (FILEGROUPDESCRIPTORW*)GlobalLock(stg.hGlobal)) {
+            for (UINT i = 0; i < g->cItems; ++i) names.push_back(g->fgd[i].cFileName);
+            GlobalUnlock(stg.hGlobal);
+        }
+        ReleaseStgMedium(&stg);
+        wchar_t tmp[MAX_PATH];
+        if (!GetTempPathW(MAX_PATH, tmp)) return out;
+        std::wstring dir = std::wstring(tmp) + L"mydock_drop";
+        CreateDirectoryW(dir.c_str(), nullptr);
+        dir += L"\\" + std::to_wstring(GetTickCount64());
+        CreateDirectoryW(dir.c_str(), nullptr);
+        for (size_t i = 0; i < names.size(); ++i) {
+            std::wstring name = names[i];
+            const size_t slash = name.find_last_of(L"\\/");
+            if (slash != std::wstring::npos) name = name.substr(slash + 1);  // flat: folders inside a virtual drop become files only
+            if (name.empty()) continue;
+            FORMATETC c{(CLIPFORMAT)fmtData, nullptr, DVASPECT_CONTENT, (LONG)i, TYMED_ISTREAM | TYMED_HGLOBAL};
+            STGMEDIUM sm{};
+            if (FAILED(d->GetData(&c, &sm))) continue;
+            const std::wstring path = dir + L"\\" + name;
+            HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            bool ok = false;
+            if (h != INVALID_HANDLE_VALUE) {
+                if (sm.tymed == TYMED_ISTREAM && sm.pstm) {
+                    BYTE buf[64 * 1024];
+                    ULONG n = 0;
+                    ok = true;
+                    while (SUCCEEDED(sm.pstm->Read(buf, sizeof(buf), &n)) && n) {
+                        DWORD wr = 0;
+                        if (!WriteFile(h, buf, n, &wr, nullptr)) { ok = false; break; }
+                    }
+                } else if (sm.tymed == TYMED_HGLOBAL && sm.hGlobal) {
+                    const SIZE_T sz = GlobalSize(sm.hGlobal);
+                    if (void* p = GlobalLock(sm.hGlobal)) {
+                        DWORD wr = 0;
+                        ok = WriteFile(h, p, (DWORD)sz, &wr, nullptr) != 0;
+                        GlobalUnlock(sm.hGlobal);
+                    }
+                }
+                CloseHandle(h);
+            }
+            ReleaseStgMedium(&sm);
+            if (ok) out.push_back(path); else DeleteFileW(path.c_str());
+        }
+        return out;
     }
     static int CountFiles(IDataObject* d) {  // 0 when the source does not hand out the list up front
         FORMATETC f{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
@@ -94,7 +157,7 @@ private:
         std::vector<std::wstring> out;
         FORMATETC f{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
         STGMEDIUM stg{};
-        if (!d || FAILED(d->GetData(&f, &stg))) return out;
+        if (!d || FAILED(d->GetData(&f, &stg))) return ExtractVirtual(d);
         if (HDROP h = (HDROP)GlobalLock(stg.hGlobal)) {
             UINT n = DragQueryFileW(h, 0xFFFFFFFF, nullptr, 0);
             for (UINT i = 0; i < n; ++i) {
@@ -107,6 +170,7 @@ private:
             GlobalUnlock(stg.hGlobal);
         }
         ReleaseStgMedium(&stg);
+        if (out.empty()) return ExtractVirtual(d);
         return out;
     }
 

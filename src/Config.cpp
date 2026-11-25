@@ -301,6 +301,7 @@ bool Config::Load() {
     ReadStr(root, "micMuteHotkey", c.micMuteHotkey);
     ReadStr(root, "clipboardHotkey", c.clipboardHotkey);
     ReadStr(root, "hideHotkey", c.hideHotkey);
+    ReadStr(root, "lyricsHotkey", c.lyricsHotkey);
     ReadExeList(root, "clipExcludeExes", c.clipExcludeExes);
     ReadInt(root, "monitorIndex", c.monitorIndex, 0, 15);
     ReadInt(root, "offsetX", c.offsetX, -4000, 4000);
@@ -360,6 +361,7 @@ bool Config::Save() const {
     j += "  \"micMuteHotkey\": " + Esc(micMuteHotkey) + ",\n";
     j += "  \"clipboardHotkey\": " + Esc(clipboardHotkey) + ",\n";
     j += "  \"hideHotkey\": " + Esc(hideHotkey) + ",\n";
+    j += "  \"lyricsHotkey\": " + Esc(lyricsHotkey) + ",\n";
     j += "  \"clipExcludeExes\": " + StrList(clipExcludeExes) + ",\n";
     j += "  \"monitorIndex\": " + std::to_string(monitorIndex) + ",\n";
     j += "  \"offsetX\": " + std::to_string(offsetX) + ",\n";

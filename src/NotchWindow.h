@@ -50,6 +50,25 @@ public:
 
     // Hooks for later phases (idle-state decorations).
     void SetMic(MicState m);
+    // timer / stopwatch (the "clock" slide)
+    int tmMode_ = 0;                 // 0 timer, 1 stopwatch
+    bool tmRunning_ = false, tmStarted_ = false;
+    int64_t tmTotalMs_ = 10 * 60000, tmRemainMs_ = 10 * 60000, tmEndTick_ = 0, tmBaseMs_ = 0, tmStartTick_ = 0;
+    float tmDoneT_ = -10.f;
+    bool tmAlert_ = false;           // finished and not yet dismissed: the idle pill shows the overtime
+    int64_t tmDoneTick_ = 0;
+    void TmDismiss();
+    bool TmIdleHit(int x, int y) const;
+    void TmCommitEdit();
+    std::wstring TmEditText() const;
+    int64_t TmValueMs() const;
+    void TmToggle();
+    void TmReset();
+    void TmTick();
+    int TmHit(int x, int y) const;
+    bool TimerSlideShown() const;
+    void PollMic();
+    bool MicDotHit(int x, int y) const;
     void SetTimerText(const std::wstring& t);
 
     HWND Hwnd() const { return hwnd_; }
@@ -182,7 +201,8 @@ private:
     std::wstring clockText_, clockPrev_, dateText_;
     float clockT0_ = -10.f;
     // toasts: a short line in the widened idle pill (copied, battery); and the fullscreen mini pill
-    std::wstring toastText_;
+    std::wstring toastText_, toastSub_;
+    int toastKind_ = 0;
     IconKind toastIcon_ = IconKind::Copy;
     bool toastWarn_ = false;
     float toastT0_ = -100.f, toastDur_ = 2.2f;
@@ -206,9 +226,14 @@ private:
     void UpdateVinylTimer();
     float vinylVel_ = 0.f, vinylAngle_ = 0.f, lastVinylT_ = 0.f, playA_ = 0.f;  // the record spins up and winds down
     bool lyricsOn_ = false;     // the lyrics button's state; it survives collapsing (the idle pill then shows the lines)
-    bool hideHotkeyOn_ = false;
+    bool hideHotkeyOn_ = false, lyricsHotkeyOn_ = false;
+    float artSwapT_ = -10.f;         // when the record last swapped its label mid-spin
     std::wstring idleLyric_, idleLyricPrev_;
     float lyrChangeT_ = -10.f;
+    std::wstring trkPrevTitle_, trkPrevArtist_;
+    float trackT_ = -10.f;              // when the track last changed (needle drop)
+    float lyrIdleW_ = 320.f;            // idle pill width that fits the current lyric line
+    void FitIdleLyricWidth();
     float accCur_[3] = {0.f, 0.f, 0.f}, accA_ = 0.f;  // eased album colour
     bool mediaStale_ = false;   // paused for 30 minutes: the Music slide goes back to the clock
     void SyncLyricsOpen();
@@ -226,6 +251,8 @@ private:
     void RequestLyrics();
     void UpdateLyricsIdx();
     bool volOpen_ = false, volDrag_ = false;  // the volume slider over the control row
+    float volPreMute_ = 0.5f;                  // volume to come back to when unmuting
+    void ToggleMute();
     float volAnim_ = 0.f, volume_ = -1.f;      // volume_: 0..1 of the playing app, -1 unknown
     int64_t volSetMs_ = 0;
     void RefreshVolume();
@@ -249,6 +276,7 @@ private:
     UINT taskbarMsg_ = 0;
     HICON trayIconH_ = nullptr;
     bool trayAdded_ = false;
+    bool hiding_ = false;               // fading out before the user-hide takes effect
     bool userHidden_ = false;           // "Hide for now": the notch stays away until shown from the tray icon
     unsigned long long dndEndFt_ = 0;   // FILETIME when a timed Do Not Disturb ends (0 = none)
     void OpenClipPanel();    // the clipboard: a panel over the shelf slide, opened from the top-left icon

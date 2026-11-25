@@ -43,7 +43,10 @@ constexpr float kPadPx = 0.66f;        // DIPs of shelf scroll per wheel unit (7
 constexpr UINT_PTR IDT_HOVER_IN = 2;
 constexpr UINT_PTR IDT_HOVER_OUT = 3;
 constexpr UINT_PTR IDT_FLASH = 4;
+constexpr int kHotkeyLyrics = 3;     // RegisterHotKey id: lyrics on / off
 constexpr int kHotkeyHide = 2;       // RegisterHotKey id: hides / shows the whole notch
+constexpr UINT_PTR IDT_TIMER = 15;       // 200 ms while a timer / stopwatch runs
+constexpr UINT_PTR IDT_MIC = 14;         // 2.5 s: is an app capturing the mic, and is it muted
 constexpr UINT_PTR IDT_MEDIASTALE = 13;  // 30 minutes paused: forget the media
 constexpr UINT kMediaStaleMs = 30u * 60u * 1000u;
 constexpr int kHotkeyClipboard = 1;  // RegisterHotKey id: opens the clipboard slide
@@ -118,6 +121,7 @@ bool NotchWindow::Create(HINSTANCE hi, const Config& cfg) {
     if (cfg_.trayIcon) AddTray(); else RemoveTray();
     UpdateClock(false);
     OnPower();
+    SetTimer(hwnd_, IDT_MIC, 2500, nullptr);
     media_.Start(hwnd_);  // now-playing follows the system media session from here on
     taskbarMsg_ = RegisterWindowMessageW(L"TaskbarCreated");
     AddTray();
@@ -141,6 +145,7 @@ void NotchWindow::Destroy() {
     if (editMode_) EndEdit(false);
     if (hotkeyOn_) UnregisterHotKey(hwnd_, kHotkeyClipboard);
     if (hideHotkeyOn_) UnregisterHotKey(hwnd_, kHotkeyHide);
+    if (lyricsHotkeyOn_) UnregisterHotKey(hwnd_, kHotkeyLyrics);
     hotkeyOn_ = false;
     RemoveTray();
     KillTimer(hwnd_, IDT_CLOCK);
@@ -191,6 +196,139 @@ void NotchWindow::SetMic(MicState m) {
     Invalidate();
 }
 
+static std::wstring TmFmt(int64_t ms, bool up) {
+    int64_t t = up ? ms / 1000 : (ms + 999) / 1000;  // a countdown shows the second it is still in
+    if (t < 0) t = 0;
+    wchar_t b[24];
+    if (t >= 3600) swprintf_s(b, L"%lld:%02lld:%02lld", t / 3600, (t / 60) % 60, t % 60);
+    else swprintf_s(b, L"%lld:%02lld", t / 60, t % 60);
+    return b;
+}
+
+int64_t NotchWindow::TmValueMs() const {
+    const int64_t now = (int64_t)GetTickCount64();
+    if (tmMode_ == 1) return tmRunning_ ? tmBaseMs_ + (now - tmStartTick_) : tmBaseMs_;
+    return tmRunning_ ? std::max<int64_t>(0, tmEndTick_ - now) : tmRemainMs_;
+}
+
+bool NotchWindow::TimerSlideShown() const {
+    return expanded_ && slideIndex_ >= 0 && slideIndex_ < (int)slideIds_.size() && slideIds_[slideIndex_] == L"clock" &&
+           std::fabs(sslide_.x - (float)slideIndex_) < 0.05f;
+}
+
+void NotchWindow::TmToggle() {
+    if (tmAlert_) TmDismiss();
+    const int64_t now = (int64_t)GetTickCount64();
+    if (tmMode_ == 1) {
+        if (tmRunning_) { tmBaseMs_ += now - tmStartTick_; tmRunning_ = false; }
+        else { tmStartTick_ = now; tmRunning_ = true; tmStarted_ = true; }
+    } else if (tmRunning_) {
+        tmRemainMs_ = std::max<int64_t>(0, tmEndTick_ - now);
+        tmRunning_ = false;
+    } else {
+        if (tmRemainMs_ <= 0) tmRemainMs_ = tmTotalMs_;
+        tmEndTick_ = now + tmRemainMs_;
+        tmRunning_ = true;
+        tmStarted_ = true;
+    }
+    if (tmRunning_) SetTimer(hwnd_, IDT_TIMER, 200, nullptr); else if (!tmAlert_) KillTimer(hwnd_, IDT_TIMER);
+    TmTick();
+}
+
+void NotchWindow::TmReset() {
+    if (tmAlert_) { TmDismiss(); }
+    tmRunning_ = tmStarted_ = false;
+    tmBaseMs_ = 0;
+    tmRemainMs_ = tmTotalMs_;
+    if (!tmAlert_) KillTimer(hwnd_, IDT_TIMER);
+    TmTick();
+}
+
+void NotchWindow::TmTick() {
+    if (tmRunning_ && tmMode_ == 0 && (int64_t)GetTickCount64() >= tmEndTick_) {  // the countdown reached zero
+        tmRunning_ = tmStarted_ = false;
+        tmRemainMs_ = tmTotalMs_;
+        tmDoneT_ = NowSec();
+        tmAlert_ = true;
+        tmDoneTick_ = (int64_t)GetTickCount64();
+        SetTimer(hwnd_, IDT_TIMER, 200, nullptr);  // keeps the overtime counting
+        if (mi_.playing) media_.PlayPause();       // the music stops when time is up
+        if (!NotifDnd()) MessageBeep(MB_ICONEXCLAMATION);
+    }
+    if (tmAlert_ && (int64_t)GetTickCount64() - tmDoneTick_ > 300000) TmDismiss();  // nobody came: stop after 5 minutes
+    SetTimerText(tmAlert_ ? std::wstring() : (tmStarted_ || tmRunning_) ? TmFmt(TmValueMs(), tmMode_ == 1) : std::wstring());  // the idle pill shows it
+    Invalidate();
+    StartAnim();
+}
+
+void NotchWindow::TmDismiss() {
+    tmAlert_ = false;
+    if (!tmRunning_) KillTimer(hwnd_, IDT_TIMER);
+    TmTick();
+}
+
+std::wstring NotchWindow::TmEditText() const {  // microwave style: digits fill in from the right (1 5 0 0 -> 15:00)
+    std::wstring d = editText_;
+    while (d.size() < 6) d.insert(d.begin(), L'0');
+    const int hh = (d[0] - L'0') * 10 + (d[1] - L'0'), mm = (d[2] - L'0') * 10 + (d[3] - L'0'), ss = (d[4] - L'0') * 10 + (d[5] - L'0');
+    wchar_t b[24];
+    if (hh > 0) swprintf_s(b, L"%d:%02d:%02d", hh, mm, ss); else swprintf_s(b, L"%d:%02d", mm, ss);
+    return b;
+}
+
+void NotchWindow::TmCommitEdit() {
+    std::wstring d = editText_;
+    while (d.size() < 6) d.insert(d.begin(), L'0');
+    const int64_t hh = (d[0] - L'0') * 10 + (d[1] - L'0'), mm = (d[2] - L'0') * 10 + (d[3] - L'0'), ss = (d[4] - L'0') * 10 + (d[5] - L'0');
+    const int64_t ms = ((hh * 60 + mm) * 60 + ss) * 1000;  // minutes and seconds past 59 just add up
+    if (ms > 0) { tmTotalMs_ = tmRemainMs_ = ms; }
+    TmTick();
+}
+
+// The countdown / stopwatch mark on the collapsed pill: tap it to open the Clock & Timer slide.
+bool NotchWindow::TmIdleHit(int x, int y) const {
+    if (expanded_ || (!tmStarted_ && !tmRunning_) || tmAlert_) return false;
+    float xl, yl;
+    if (!ToPillLocal(x, y, xl, yl)) return false;
+    const float w = sw_.x, pad = unread_ > 0 ? 16.f : 0.f;
+    if (MusicIdle()) return xl >= w - sext_.x * 0.5f - 82.f && xl <= w - sext_.x * 0.5f - 32.f;
+    return xl >= w - 86.f - pad && xl <= w - 14.f - pad;
+}
+
+int NotchWindow::TmHit(int x, int y) const {
+    if (!TimerSlideShown()) return 0;
+    float xl, yl;
+    if (!ToPillLocal(x, y, xl, yl)) return 0;
+    const float w = sw_.x, cx = w * 0.5f;
+    if (std::fabs(yl - kTmSegCy) <= kTmSegH * 0.5f + 3.f && std::fabs(xl - cx) <= kTmSegW * 0.5f) return xl < cx ? 10 : 11;
+    if (tmMode_ == 0 && !tmRunning_ && yl >= kTmDigY0 && yl <= kTmDigY1 && std::fabs(xl - cx) <= 90.f) return 4;  // the digits: type a time
+    if (std::fabs(yl - kTmCtlY) <= 18.f) {
+        if (std::fabs(xl - cx) <= 20.f) return 2;
+        if (std::fabs(xl - TmCtlX(w, 0)) <= 31.f) return 1;
+        if (tmMode_ == 0 && std::fabs(xl - TmCtlX(w, 2)) <= 31.f) return 3;
+    }
+    if (tmMode_ == 0 && !tmStarted_ && !tmRunning_ && std::fabs(yl - kTmRowY) <= kTmChipH * 0.5f + 3.f)
+        for (int i = 0; i < 4; ++i)
+            if (xl >= TmChipX(w, i) && xl <= TmChipX(w, i) + kTmChipW) return 20 + i;
+    return 0;
+}
+
+void NotchWindow::PollMic() {
+    if (dormant_) return;
+    const MicInfo mi = MicQuery();
+    SetMic(!mi.present || !mi.inUse ? MicState::None : mi.muted ? MicState::Muted : MicState::Active);
+}
+
+bool NotchWindow::MicDotHit(int x, int y) const {
+    if (expanded_ || mic_ == MicState::None) return false;
+    float xl, yl;
+    if (!ToPillLocal(x, y, xl, yl)) return false;
+    float cx, cy;
+    if (MusicIdle() && !MiniShown()) { cx = sext_.x * 0.5f + 31.f; cy = kIdleH * 0.5f - 8.5f; }
+    else { cx = sw_.x - 14.f - (unread_ > 0 ? 16.f : 0.f); cy = kIdleH * 0.5f; }
+    return (xl - cx) * (xl - cx) + (yl - cy) * (yl - cy) <= 10.f * 10.f;
+}
+
 void NotchWindow::SetTimerText(const std::wstring& t) {
     if (timerText_ == t) return;
     const bool widthChanged = timerText_.empty() != t.empty();
@@ -202,8 +340,8 @@ void NotchWindow::SetTimerText(const std::wstring& t) {
 // ------------------------------------------------------------------ placement
 float NotchWindow::IdleWidth() const {
     if (MiniShown()) return 40.f;
-    if (MusicIdle()) return kIdleW + 96.f + (LyricsIdleWide() ? 74.f : 0.f);  // lyrics mode: wide enough for the lines, and the same width for every line
-    return kIdleW + (timerText_.empty() ? 0.f : 50.f) + (shelf_.Empty() ? 0.f : 16.f);
+    if (MusicIdle()) return LyricsIdleWide() ? lyrIdleW_ : kIdleW + 96.f;  // lyrics mode: the pill breathes to fit each line
+    return kIdleW + (timerText_.empty() ? 0.f : 64.f) + (shelf_.Empty() ? 0.f : 16.f);
 }  // a little wider with staged files so the tray badge has room
 
 void NotchWindow::ResolveMonitor() {
@@ -313,7 +451,7 @@ void NotchWindow::ArmCollapse() {
 }
 
 float NotchWindow::TargetOpacity() const {
-    if (dormant_) return 0.f;
+    if (dormant_ || hiding_) return 0.f;
     const bool active = expanded_ || dragActive_ || pressing_;
     switch (guard_.mode) {
         case ContextMode::BrowserClickThrough: return active ? 1.f : 0.35f;
@@ -328,6 +466,7 @@ void NotchWindow::Retarget() {
     float tw = expanded_ ? ExpandedW() : IdleWidth() + ext;
     miniHold_ = MiniWanted() || (miniHold_ && guard_.mode == ContextMode::FullscreenVideo && !expanded_ && sop_.x > 0.03f);
     float th = expanded_ ? ExpandedH() : (MiniShown() ? 28.f : kIdleH);
+    if (hiding_) { tw = IdleWidth() * 0.7f; th = kIdleH * 0.45f; }  // tuck away while fading
     sext_.t = ext;
     if (!expanded_ && pull_ > 0.f) {
         th += pull_;
@@ -395,6 +534,8 @@ void NotchWindow::EnterDormant() {
     KillTimer(hwnd_, IDT_HOVER_IN);
     KillTimer(hwnd_, IDT_HOVER_OUT);
     KillTimer(hwnd_, IDT_CLOCK);
+    KillTimer(hwnd_, IDT_MIC);
+    mic_ = MicState::None;
     animating_ = false;
     hoverArmed_ = false;
     expanded_ = dragActive_ = pressing_ = false;
@@ -421,6 +562,7 @@ void NotchWindow::EnterDormant() {
 
 void NotchWindow::ExitDormant() {
     dormant_ = false;
+    SetTimer(hwnd_, IDT_MIC, 2500, nullptr);
     UpdateClock(false);
     Reposition();
     ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
@@ -495,7 +637,14 @@ void NotchWindow::OnDragLeave() {
 void NotchWindow::OnDrop(std::vector<std::wstring>&& paths) {
     dragActive_ = false;
     const size_t oldCount = shelf_.Items().size();
-    shelf_.Add(std::move(paths));
+    {   // files saved from virtual drops (mail, browsers, Office) live in our temp folder: the shelf cleans them up
+        wchar_t tmp[MAX_PATH];
+        const std::wstring drop = GetTempPathW(MAX_PATH, tmp) ? std::wstring(tmp) + L"mydock_drop\\" : std::wstring();
+        std::vector<std::wstring> own, real;
+        for (auto& p : paths) (!drop.empty() && _wcsnicmp(p.c_str(), drop.c_str(), drop.size()) == 0 ? own : real).push_back(std::move(p));
+        if (!real.empty()) shelf_.Add(std::move(real));
+        if (!own.empty()) shelf_.Add(std::move(own), true);
+    }
     {   // a ripple from the drop point, and a small landing bounce for each new tile
         DropRipple r{dragCx_ >= 0.f ? dragCx_ : sw_.x * 0.5f, dragCy_ >= 0.f ? dragCy_ : 80.f, {}};
         QueryPerformanceCounter(&r.t0);
@@ -584,8 +733,20 @@ void NotchWindow::UpdateLyricsIdx() {
         idleLyricPrev_ = idleLyric_;
         idleLyric_ = idx >= 0 ? lyrLines_[(size_t)idx].text : std::wstring();
         lyrChangeT_ = NowSec();
+        FitIdleLyricWidth();
     }
     lyrIdx_ = idx;
+}
+
+void NotchWindow::FitIdleLyricWidth() {
+    // pill = text + art/bars margins (81 px); short lines tighten it, long ones stop at the cap and split in two
+    constexpr float kMin = 276.f, kMax = 346.f;
+    float tw = rend_.MeasureIdleLyric(idleLyric_);
+    float want = tw > 0.f ? std::clamp(tw + 81.f, kMin, kMax) : kMin;
+    if (idleLyric_.empty() || tw <= 0.f) want = kMin;
+    if (std::fabs(want - lyrIdleW_) < 6.f) return;  // hysteresis: ignore tiny differences
+    lyrIdleW_ = want;
+    if (!expanded_ && hwnd_) Retarget();
 }
 
 void NotchWindow::RefreshVolume() {
@@ -605,11 +766,19 @@ void NotchWindow::ToggleVolume() {
     StartAnim();
 }
 
+void NotchWindow::ToggleMute() {
+    if (volume_ > 0.01f) { volPreMute_ = volume_; volume_ = 0.f; }
+    else volume_ = std::max(volPreMute_, 0.1f);
+    AppVolumeSet(mi_.srcApp, volume_);
+    Invalidate();
+    StartAnim();
+}
+
 void NotchWindow::SetVolumeAt(int x) {
     float xl, yl;
     ToPillLocal(x, 0, xl, yl);
     const float pw = PlayerW(lyrAnim_);
-    const float f = std::clamp((xl - VolX0(pw)) / (VolX1(pw) - VolX0(pw)), 0.f, 1.f);
+    const float f = std::clamp((xl - VolTrackX0(pw)) / (VolX1(pw) - VolTrackX0(pw)), 0.f, 1.f);
     volume_ = f;
     const int64_t now = (int64_t)GetTickCount64();
     if (now - volSetMs_ >= 30) {  // a few updates a second are plenty
@@ -658,7 +827,8 @@ int NotchWindow::MediaHit(int x, int y, float* frac) const {
     ToPillLocal(x, y, xl, yl);
     const float w = sw_.x, pw = PlayerW(lyrAnim_);
     if (volOpen_ && volAnim_ > 0.5f && std::fabs(yl - kMedCtlY) <= 14.f && xl >= VolX0(pw) - 8.f && xl <= VolX1(pw) + 8.f) {
-        if (frac) *frac = std::clamp((xl - VolX0(pw)) / (VolX1(pw) - VolX0(pw)), 0.f, 1.f);
+        if (xl < VolX0(pw) + 26.f) return 202;  // the mute switch
+        if (frac) *frac = std::clamp((xl - VolTrackX0(pw)) / (VolX1(pw) - VolTrackX0(pw)), 0.f, 1.f);
         return 201;
     }
     for (int i = 0; i < 7; ++i) {
@@ -671,6 +841,7 @@ int NotchWindow::MediaHit(int x, int y, float* frac) const {
         if (frac) *frac = std::clamp((xl - MediaBarX0()) / (MediaBarX1(pw) - MediaBarX0()), 0.f, 1.f);
         return 200;
     }
+    if (xl >= kMedTextX - 8.f && xl <= pw - 52.f && yl >= 20.f && yl <= 50.f && !mi_.srcApp.empty()) return 300;  // title
     if (lyricsOpen_ && lyrAnim_ > 0.6f && lyrState_ == LyricsState::Ready && xl >= LyricsX0(pw) - 6.f && xl <= LyricsX1(w) + 6.f) {
         const int c = (int)std::floor(lyrScroll_ + 0.5f);
         for (int j = c - 2; j <= c + 2; ++j) {
@@ -694,6 +865,17 @@ void NotchWindow::OnMediaChanged() {
         if (mediaStale_) { mediaStale_ = false; Retarget(); }
     }
     if (mi_.active && !mi_.playing && (prev.playing || prev.title != mi_.title || !prev.active)) SetTimer(hwnd_, IDT_MEDIASTALE, kMediaStaleMs, nullptr);
+    if (prev.active && mi_.active && prev.title != mi_.title && !prev.title.empty()) {  // needle drop: old words leave, new arrive, the record flicks
+        trkPrevTitle_ = prev.title;
+        trkPrevArtist_ = prev.artist;
+        trackT_ = NowSec();
+        if (MusicIdle()) vinylVel_ = std::max(vinylVel_, 1000.f);  // the record whirls: the label swaps while it blurs past
+    }
+    if (prev.active && mi_.active && prev.artGen != mi_.artGen && NowSec() - trackT_ < 4.f) {  // new thumbnail: swap it at top speed
+        artSwapT_ = NowSec();
+        if (MusicIdle()) vinylVel_ = std::max(vinylVel_, 1000.f);
+        StartAnim();
+    }
     if (lyricsOn_ && MediaActive() && (prev.title != mi_.title || prev.artist != mi_.artist)) RequestLyrics();
     if (visible && MediaActive() && !volDrag_) RefreshVolume();
     if (visible) Retarget();  // full size <-> clock, and the idle pill's width, depend on this
@@ -1012,6 +1194,39 @@ void NotchWindow::AfterRemove() {
 }
 
 void NotchWindow::OnLButtonDown(int x, int y) {
+    if (MicDotHit(x, y)) { MicToggleMute(); PollMic(); return; }  // the mic dot is a mute switch
+    if (editMode_ == 3) { EndEdit(true); return; }  // any click while typing a time sets it
+    if (tmAlert_ && !expanded_) { TmDismiss(); return; }  // tap the pill to silence the finished timer
+    if (TmIdleHit(x, y)) {  // tap the countdown mark: open the Clock & Timer slide
+        const auto it = std::find(slideIds_.begin(), slideIds_.end(), std::wstring(L"clock"));
+        if (it != slideIds_.end()) { Expand(); GoTo((int)(it - slideIds_.begin()), 2); StartAnim(); }
+        return;
+    }
+    if (const int tc = TmHit(x, y)) {
+        switch (tc) {
+            case 4:
+                if (tmAlert_) TmDismiss();
+                BeginEdit(3, L"", 0);
+                break;
+            case 1: TmReset(); break;
+            case 2: TmToggle(); break;
+            case 3:
+                tmTotalMs_ += 60000;
+                if (tmRunning_) tmEndTick_ += 60000; else tmRemainMs_ += 60000;
+                TmTick();
+                break;
+            case 10: case 11:
+                if (tmMode_ != tc - 10) {
+                    if (tmRunning_) TmToggle();  // pause what was running
+                    tmMode_ = tc - 10;
+                    TmTick();
+                }
+                break;
+            default:
+                if (tc >= 20 && tc < 24) { tmTotalMs_ = tmRemainMs_ = (int64_t)kTmPresets[tc - 20] * 60000; TmTick(); }
+        }
+        return;
+    }
     if (!expanded_ && BannerClickable()) {  // click on the idle preview: go to the app
         ActivateNotif(notifs_.size() - 1);
         return;
@@ -1043,6 +1258,10 @@ void NotchWindow::OnLButtonDown(int x, int y) {
             case 104: media_.Next(); return;
             case 105: if (mi_.canRepeat) media_.SetRepeat(mi_.repeat == 0 ? 2 : mi_.repeat == 2 ? 1 : 0); return;  // off -> list -> one -> off
             case 106: ToggleVolume(); return;
+            case 300:  // the title: jump to the app that is playing
+                if (AppBringToFront(mi_.srcApp, mi_.title)) Collapse();
+                return;
+            case 202: ToggleMute(); return;
             case 201:  // volume slider: press sets, drag adjusts
                 volDrag_ = true;
                 SetCapture(hwnd_);
@@ -1249,10 +1468,12 @@ void NotchWindow::ApplyHotkey() {
     if (!hwnd_) return;
     if (hotkeyOn_) UnregisterHotKey(hwnd_, kHotkeyClipboard);
     if (hideHotkeyOn_) UnregisterHotKey(hwnd_, kHotkeyHide);
-    hotkeyOn_ = hideHotkeyOn_ = false;
+    if (lyricsHotkeyOn_) UnregisterHotKey(hwnd_, kHotkeyLyrics);
+    hotkeyOn_ = hideHotkeyOn_ = lyricsHotkeyOn_ = false;
     UINT mods = 0, vk = 0;
     if (ParseHotkey(cfg_.clipboardHotkey, mods, vk)) hotkeyOn_ = RegisterHotKey(hwnd_, kHotkeyClipboard, mods, vk) != 0;  // taken by another app: skipped quietly
     if (ParseHotkey(cfg_.hideHotkey, mods, vk)) hideHotkeyOn_ = RegisterHotKey(hwnd_, kHotkeyHide, mods, vk) != 0;
+    if (ParseHotkey(cfg_.lyricsHotkey, mods, vk)) lyricsHotkeyOn_ = RegisterHotKey(hwnd_, kHotkeyLyrics, mods, vk) != 0;
 }
 
 void NotchWindow::OnClipHotkey() {
@@ -1281,6 +1502,7 @@ void NotchWindow::OnDockButton(DockBtn b) {
             break;
         case DockBtn::Snip:
             if (clipOpen_) break;
+            if (shelf_.SnipArmed()) { shelf_.CancelSnip(); break; }  // a second click cancels the wait
             shelf_.StartSnip();
             Collapse();  // get out of the way of the snipping overlay; the shot is staged when ready
             return;
@@ -1383,7 +1605,9 @@ void NotchWindow::EndEdit(bool commit) {
     LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
     SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE);
     if (commit) {
-        if (mode == 1) {
+        if (mode == 3) {
+            TmCommitEdit();
+        } else if (mode == 1) {
             shelf_.StartZip(editText_, SelectedIds());  // selected files only; nothing selected = every file
             sel_.clear();
         } else {
@@ -1398,6 +1622,14 @@ void NotchWindow::EndEdit(bool commit) {
 }
 
 void NotchWindow::OnChar(wchar_t ch) {
+    if (editMode_ == 3) {  // digits only, shifted in from the right, at most six
+        if (ch >= L'0' && ch <= L'9') {
+            if (editSelAll_) { editText_.clear(); editSelAll_ = false; }
+            if (editText_.size() < 6 && !(editText_.empty() && ch == L'0')) editText_.push_back(ch);
+            Invalidate();
+        }
+        return;
+    }
     if (!editMode_ || ch < 32 || wcschr(L"\\/:*?\"<>|", ch)) return;
     if (editSelAll_) {
         editText_.clear();
@@ -1413,6 +1645,12 @@ void NotchWindow::OnChar(wchar_t ch) {
 
 void NotchWindow::OnKeyDown(WPARAM vk) {
     if (!editMode_) return;
+    if (editMode_ == 3) {
+        if (vk == VK_RETURN) EndEdit(true);
+        else if (vk == VK_ESCAPE) EndEdit(false);
+        else if (vk == VK_BACK) { if (editSelAll_) editText_.clear(); else if (!editText_.empty()) editText_.pop_back(); editSelAll_ = false; Invalidate(); }
+        return;
+    }
     const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     auto clearAll = [&] { editText_.clear(); editCaret_ = 0; editSelAll_ = false; };
     switch (vk) {
@@ -1716,9 +1954,24 @@ void NotchWindow::OnTray(WPARAM, LPARAM l) {
 }
 
 void NotchWindow::SetUserHidden(bool hide) {
-    if (userHidden_ == hide) return;
-    userHidden_ = hide;
-    ApplyGuard(guard_);  // hidden counts like a game: the window is hidden and the renderer is released
+    if (hide) {
+        if (userHidden_ || hiding_) return;
+        if (dormant_ || !hwnd_) { userHidden_ = true; ApplyGuard(guard_); return; }
+        hiding_ = true;          // fade and tuck the pill away first; the tick finishes the job
+        Collapse();
+        Retarget();
+        return;
+    }
+    if (hiding_) { hiding_ = false; Retarget(); return; }  // changed our mind mid-fade
+    if (!userHidden_) return;
+    userHidden_ = false;
+    ApplyGuard(guard_);
+    if (!dormant_) {  // grow back in from a small, faint pill
+        sw_.x = IdleWidth() * 0.7f;
+        sh_.x = kIdleH * 0.45f;
+        sop_.x = 0.f;
+        Retarget();
+    }
 }
 
 void NotchWindow::SetDnd(unsigned long long ms) {
@@ -2032,6 +2285,8 @@ void NotchWindow::SyncBanner() {
 void NotchWindow::ShowToast(const std::wstring& text, IconKind icon, bool warn, float dur) {
     if (!hwnd_ || dormant_) return;
     toastText_ = text;
+    toastSub_.clear();
+    toastKind_ = 0;
     toastIcon_ = icon;
     toastWarn_ = warn;
     toastDur_ = dur;
@@ -2064,7 +2319,27 @@ bool NotchWindow::MiniWanted() const {
 
 void NotchWindow::CheckCopyToast(uint32_t before) {
     const uint32_t now = shelf_.ClipEvents();
-    if (now != before && true) ShowToast(L"Copied", IconKind::Copy, false, 1.6f);
+    if (now == before) return;
+    std::wstring sub;
+    const ClipEntry* newest = nullptr;  // the entry that was just added has the highest id
+    for (const auto& e : shelf_.Clips()) if (!newest || e.id > newest->id) newest = &e;
+    if (newest) {
+        if (newest->image) {
+            sub = L"Image " + std::to_wstring(newest->w) + L"\u00D7" + std::to_wstring(newest->h);
+        } else {
+            bool space = false;
+            for (wchar_t ch : newest->text) {  // one tidy line
+                if (ch == L'\r' || ch == L'\n' || ch == L'\t' || ch == L' ') { space = !sub.empty(); continue; }
+                if (space) { sub.push_back(L' '); space = false; }
+                sub.push_back(ch);
+                if (sub.size() > 24) break;
+            }
+            if (sub.size() > 22) { sub.resize(21); sub += L"\u2026"; }
+        }
+    }
+    ShowToast(L"Copied", IconKind::Copy, false, 2.0f);
+    toastKind_ = 1;
+    toastSub_ = sub;
 }
 
 // Battery banners: WM_POWERBROADCAST is delivered to us, so there is no polling at all.
@@ -2195,7 +2470,7 @@ float NotchWindow::BellSwing() const {
 
 bool NotchWindow::NotifBusy() const {
     return ClockBusy() || toastWide_ != ToastWanted() || (toastWide_ && NowSec() - toastT0_ < toastDur_ + 0.05f) || (unread_ > 0 && (NotifAge() < 0.5f || (NotifAge() > kPreviewSec - 0.3f && NotifAge() < kPreviewSec + 0.1f))) || bannerWide_ != BannerWanted() ||
-           std::fabs((ChipWanted() ? 1.f : 0.f) - chipA_) > 0.002f || std::fabs((notifOpen_ ? 1.f : 0.f) - notifOpenAnim_) > 0.002f || std::fabs((clipOpen_ ? 1.f : 0.f) - clipOpenAnim_) > 0.002f || std::fabs((volOpen_ ? 1.f : 0.f) - volAnim_) > 0.002f || std::fabs((lyricsOpen_ ? 1.f : 0.f) - lyrAnim_) > 0.002f || std::fabs(((MediaActive() && mi_.accent != 0) ? 1.f : 0.f) - accA_) > 0.003f || AccentBusy() || (lyricsOpen_ && std::fabs((float)lyrIdx_ - lyrScroll_) > 0.003f) || std::fabs(notifScrollT_ - notifScroll_) > 0.002f ||
+           std::fabs((ChipWanted() ? 1.f : 0.f) - chipA_) > 0.002f || std::fabs((notifOpen_ ? 1.f : 0.f) - notifOpenAnim_) > 0.002f || std::fabs((clipOpen_ ? 1.f : 0.f) - clipOpenAnim_) > 0.002f || std::fabs((volOpen_ ? 1.f : 0.f) - volAnim_) > 0.002f || std::fabs((lyricsOpen_ ? 1.f : 0.f) - lyrAnim_) > 0.002f || std::fabs(((MediaActive() && mi_.accent != 0) ? 1.f : 0.f) - accA_) > 0.003f || AccentBusy() || NowSec() - tmDoneT_ < 2.f || tmAlert_ || ((MusicIdle() || expanded_) && (NowSec() - trackT_ < 1.2f || NowSec() - artSwapT_ < 1.f)) || (lyricsOpen_ && std::fabs((float)lyrIdx_ - lyrScroll_) > 0.003f) || std::fabs(notifScrollT_ - notifScroll_) > 0.002f ||
            std::fabs(GlowTarget() - glow_) >= 0.002f || (unread_ > 0 && NotifAge() <= 3.5f);
 }
 
@@ -2371,6 +2646,12 @@ void NotchWindow::OnAnimTick() {
     moving |= !(sw_.Settled() && sh_.Settled() && sext_.Settled() && sview_.Settled() && sslide_.Settled());
     RenderNow();
 
+    if (hiding_ && sop_.x < 0.02f) {  // fade finished: now really go dormant (releases the renderer)
+        hiding_ = false;
+        userHidden_ = true;
+        ApplyGuard(guard_);
+        return;
+    }
     if (!moving) {  // velocity is zero everywhere: stop the render loop completely
         pumpRun_ = false;
         animating_ = false;
@@ -2382,8 +2663,8 @@ Scene NotchWindow::BuildScene() const {
     Scene s;
     s.pillW = sw_.x;
     s.pillH = sh_.x;
-    const float idle = IdleWidth();
-    s.progress = std::clamp((sw_.x - sext_.x - idle) / (kCompactW - idle), 0.f, 1.f);
+    // Height-based: the idle pill may be as wide as the compact one (music/lyrics), so width can't tell collapsed from open.
+    s.progress = std::clamp((sh_.x - kIdleH) / (kCompactH - kIdleH), 0.f, 1.f);
     s.contentGate = expanded_ ? std::clamp((NowSec() - expandT0_ - 0.09f) / 0.14f, 0.f, 1.f) : 1.f;
     s.idleExt = sext_.x;
     s.slidePos = sslide_.x;
@@ -2400,6 +2681,28 @@ Scene NotchWindow::BuildScene() const {
     s.idleLyric = &idleLyric_;
     s.idleLyricPrev = &idleLyricPrev_;
     s.idleLyricRoll = std::clamp((NowSec() - lyrChangeT_) / 0.34f, 0.f, 1.f);
+    {   // timer slide
+        static std::wstring tmText;
+        tmText = TmFmt(TmValueMs(), tmMode_ == 1);
+        if (editMode_ == 3) tmText = TmEditText();
+        s.tmText = &tmText;
+        s.tmEditing = editMode_ == 3;
+        s.tmActive = tmStarted_ || tmRunning_;
+        s.tmAlert = tmAlert_ ? (float)((int64_t)GetTickCount64() - tmDoneTick_) / 1000.f : -1.f;
+        s.tmMode = tmMode_;
+        s.tmRunning = tmRunning_;
+        s.tmStarted = tmStarted_;
+        s.tmFrac = tmTotalMs_ > 0 ? std::clamp((float)TmValueMs() / (float)tmTotalMs_, 0.f, 1.f) : 0.f;
+        s.tmPreset = -1;
+        for (int i = 0; i < 4; ++i) if (tmTotalMs_ == (int64_t)kTmPresets[i] * 60000) s.tmPreset = i;
+        s.tmDone = std::exp(-(NowSec() - tmDoneT_) / 0.9f);
+    }
+    s.prevTitle = &trkPrevTitle_;
+    s.prevArtist = &trkPrevArtist_;
+    s.sinceTrack = NowSec() - artSwapT_;  // the cover flip follows the cover itself changing
+    s.vinylSwap = NowSec() - artSwapT_ < 1.f ? std::clamp((NowSec() - artSwapT_ - 0.14f) / 0.16f, 0.f, 1.f) : 1.f;
+    s.trackRoll = std::clamp((NowSec() - trackT_) / 0.38f, 0.f, 1.f);
+    s.trackPulse = std::exp(-(NowSec() - trackT_) / 0.7f);
     s.lyricPulse = std::exp(-(NowSec() - lyrChangeT_) / 0.45f);  // a swell of glow each time a new line arrives
     s.acc[0] = accCur_[0]; s.acc[1] = accCur_[1]; s.acc[2] = accCur_[2];
     s.accA = accA_;
@@ -2415,7 +2718,7 @@ Scene NotchWindow::BuildScene() const {
     s.levelOk = meter_.Ok();
     s.musicT = NowSec();
     s.homeIdle = HomeIdle();  // also while collapsing, so "Now Playing" never peeks through the fade
-    s.clockText = (cfg_.idleClock || expanded_ || s.homeIdle) ? &clockText_ : nullptr;
+    s.clockText = (!tmAlert_ || expanded_) && (cfg_.idleClock || expanded_ || s.homeIdle) ? &clockText_ : nullptr;
     s.dateText = &dateText_;
     s.clockPrev = &clockPrev_;
     s.clockRoll = std::clamp((NowSec() - clockT0_) / kRollSec, 0.f, 1.f);
@@ -2427,6 +2730,9 @@ Scene NotchWindow::BuildScene() const {
     s.mini = MiniShown();
     s.hideIdle = guard_.mode == ContextMode::FullscreenVideo && !MiniShown();  // fading out in fullscreen: no idle clock
     s.toastText = &toastText_;
+    s.toastKind = toastKind_;
+    s.toastSub = &toastSub_;
+    s.toastAge = NowSec() - toastT0_;
     s.toastA = ToastAlpha();
     s.toastIcon = (int)toastIcon_;
     s.toastWarn = toastWarn_;
@@ -2554,6 +2860,12 @@ LRESULT NotchWindow::Handle(UINT m, WPARAM w, LPARAM l) {
         }
         case WM_HOTKEY:
             if (w == kHotkeyClipboard) OnClipHotkey();
+            else if (w == kHotkeyLyrics) {
+                if (!dormant_) {
+                    ToggleLyrics();
+                    ShowToast(lyricsOn_ ? L"Lyrics on" : L"Lyrics off", IconKind::Lyrics, false, 1.4f);
+                }
+            }
             else if (w == kHotkeyHide) SetUserHidden(!userHidden_);  // works while hidden too: the hotkey is registered either way
             return 0;
         case WM_MOUSEACTIVATE:
@@ -2651,6 +2963,12 @@ LRESULT NotchWindow::Handle(UINT m, WPARAM w, LPARAM l) {
                     break;
                 case IDT_DND:
                     ClearDnd();
+                    break;
+                case IDT_MIC:
+                    PollMic();
+                    break;
+                case IDT_TIMER:
+                    TmTick();
                     break;
                 case IDT_VINYL: {
                     if (!MusicIdle()) { UpdateVinylTimer(); break; }

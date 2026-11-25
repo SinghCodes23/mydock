@@ -594,7 +594,8 @@ void FileShelf::DisarmSnip() {
         watch_.reset();
     }
     snipArmed_ = false;
-    if (notify_) KillTimer(notify_, IDT_SHELF_SNIP);
+    if (notify_) { KillTimer(notify_, IDT_SHELF_SNIP); KillTimer(notify_, IDT_SHELF_SNIPPOLL); }
+    snipSeen_ = false; snipGoneAt_ = 0;
     if (!pendingSnipPng_.empty()) {
         DeleteFileW(pendingSnipPng_.c_str());
         pendingSnipPng_.clear();
@@ -610,7 +611,11 @@ void FileShelf::StartSnip() {
     if (!w->dir.empty()) w->before = ListImages(w->dir);
     watch_ = w;
     snipArmed_ = true;
-    snipUntil_ = GetTickCount64() + 90000;
+    snipStart_ = GetTickCount64();
+    snipFg0_ = GetForegroundWindow();
+    snipFgMoved_ = false;
+    snipUntil_ = snipStart_ + 45000;
+    SetTimer(notify_, IDT_SHELF_SNIPPOLL, 250, nullptr);
     if (!w->dir.empty()) {
         auto* holder = new std::shared_ptr<SnipWatch>(w);
         HANDLE t = (HANDLE)_beginthreadex(nullptr, 0, SnipThread, holder, 0, nullptr);
@@ -1006,6 +1011,29 @@ bool FileShelf::HandleMessage(UINT m, WPARAM w, LPARAM l) {
                     Add({png}, true);
                     Changed(true);
                 }
+                return true;
+            }
+            if (w == IDT_SHELF_SNIPPOLL) {
+                if (!snipArmed_) { KillTimer(notify_, IDT_SHELF_SNIPPOLL); return true; }
+                const ULONGLONG now = GetTickCount64();
+                bool cancel = false;
+                if (pendingSnipPng_.empty()) {
+                    if (now > snipUntil_) cancel = true;
+                    else if (now - snipStart_ > 600 && (GetAsyncKeyState(VK_ESCAPE) & 0x8000)) cancel = true;
+                    else {
+                        // The capture overlay appears, then disappears; if it vanished and no image arrived, it was cancelled.
+                        // Seen = the capture UI exists: its overlay window, or the foreground left the app we started from.
+                        const HWND fg = GetForegroundWindow();
+                        if (fg && fg != snipFg0_) snipFgMoved_ = true;
+                        const bool up = FindWindowW(nullptr, L"Snipping Tool Overlay") != nullptr || (snipFgMoved_ && fg != snipFg0_);
+                        if (up) { snipSeen_ = true; snipGoneAt_ = 0; }
+                        else if (snipSeen_) {
+                            if (!snipGoneAt_) snipGoneAt_ = now;
+                            else if (now - snipGoneAt_ > 2500) cancel = true;
+                        }
+                    }
+                }
+                if (cancel) { DisarmSnip(); Changed(false); }
                 return true;
             }
             if (w == IDT_SHELF_CLEANUP) {

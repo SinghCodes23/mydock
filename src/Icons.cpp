@@ -77,6 +77,10 @@ std::string IconData(IconKind k) {
             return "M3 6h18 M3 11h12 M3 16h16 M3 21h9";
         case IconKind::Volume:
             return "M11 5L6 9H2v6h4l5 4V5z M15.5 8.5a5 5 0 0 1 0 7 M19 5a10 10 0 0 1 0 14";
+        case IconKind::Hourglass:
+            return "M6 3h12 M6 21h12 M7 3v3a5 5 0 0 0 2 4l3 2-3 2a5 5 0 0 0-2 4v3 M17 3v3a5 5 0 0 1-2 4l-3 2 3 2a5 5 0 0 1 2 4v3";
+        case IconKind::Stopwatch:
+            return Circle(12, 13.5f, 7.5f) + "M12 10v4l2.5 1.5 M10 2.5h4 M12 2.5v3.5 M18.6 7.4l1.4-1.4";
         case IconKind::VolumeMute:
             return "M11 5L6 9H2v6h4l5 4V5z M22 9l-6 6 M16 9l6 6";
         case IconKind::Prev:

@@ -52,7 +52,14 @@ inline float MediaCtlX(float pw, int i) {
 }
 inline float MediaCtlY(int i) { return (i == 0 || i == 6) ? kMedAuxY : kMedCtlY; }
 inline float VolX0(float pw) { return MediaCtlX(pw, 1) - 8.f; }  // the volume slider opens over the core row
+inline float VolTrackX0(float pw) { return VolX0(pw) + 34.f; }  // the mute button takes the left end
 inline float VolX1(float pw) { return MediaCtlX(pw, 5) + 8.f; }
+// Timer slide layout (pill-local, w = pill width): mode switch, big digits, presets or progress bar, then controls
+inline constexpr float kTmSegCy = 24.f, kTmSegW = 168.f, kTmSegH = 22.f, kTmDigY0 = 38.f, kTmDigY1 = 84.f, kTmRowY = 97.f, kTmCtlY = 123.f;
+inline constexpr float kTmChipW = 46.f, kTmChipH = 20.f, kTmChipGap = 8.f;
+inline float TmChipX(float w, int i) { return w * 0.5f - (4 * kTmChipW + 3 * kTmChipGap) * 0.5f + (float)i * (kTmChipW + kTmChipGap); }  // left edge
+inline float TmCtlX(float w, int i) { return w * 0.5f + (float)(i - 1) * 88.f; }  // 0 reset, 1 play, 2 +1 min
+inline constexpr int kTmPresets[4] = {5, 10, 25, 45};
 // Lyrics panel rows (pill-local): x from the player column's edge, vertical centre and row pitch
 inline constexpr float kLyrCy = 74.f, kLyrRow = 25.f;
 inline float LyricsX0(float pw) { return pw + 16.f; }
@@ -198,6 +205,15 @@ struct Scene {
     LyricsState lyrState = LyricsState::None;
     float lyrA = 0.f;           // lyrics panel open amount 0..1
     float lyrScroll = 0.f;      // fractional index of the line in the middle
+    float tmAlert = -1.f;                 // timer finished: seconds since, -1 = none
+    bool tmActive = false;                // a timer / stopwatch is running or paused mid-way
+    bool tmEditing = false;               // typing a time
+    int tmMode = 0;                       // 0 timer, 1 stopwatch
+    const std::wstring* tmText = nullptr; // the big digits
+    float tmFrac = 0.f;                   // timer: remaining fraction (progress bar)
+    bool tmRunning = false, tmStarted = false;
+    int tmPreset = -1;                    // index into kTmPresets matching the total, or -1
+    float tmDone = 0.f;                   // 1 right at the finish, decaying
     float mediaVolA = 0.f;      // volume slider open amount 0..1
     float mediaVol = 1.f;       // 0..1; negative = unknown (button dimmed)
     float acc[3] = {0.f, 0.f, 0.f};  // album colour (0..1 rgb) for glows
@@ -206,6 +222,12 @@ struct Scene {
     const std::wstring* idleLyric = nullptr;      // current / previous line and the roll between them
     const std::wstring* idleLyricPrev = nullptr;
     float idleLyricRoll = 1.f;
+    const std::wstring* prevTitle = nullptr;   // the track that just left (needle-drop roll)
+    const std::wstring* prevArtist = nullptr;
+    float sinceTrack = 10.f;    // seconds since the track / cover last changed (flip animation on the music slide)
+    float vinylSwap = 1.f;      // 0 = old label, 1 = new label (the swap happens mid-spin)
+    float trackRoll = 1.f;      // 0 -> 1 as the new title slides in
+    float trackPulse = 0.f;     // 1 right as the track changes, decaying: a one-off glow pulse in the new colour
     float lyricPulse = 0.f;     // 1 right as a new line arrives, decaying
     float playA = 1.f;          // 1 playing, 0 paused (bars and glow fade)
     float vinylDeg = 0.f;       // record rotation
@@ -219,6 +241,9 @@ struct Scene {
     float toastA = 0.f;
     int toastIcon = 0;          // IconKind
     bool toastWarn = false;     // orange
+    int toastKind = 0;          // 1 = the premium Copied toast
+    const std::wstring* toastSub = nullptr;  // grey peek of what was copied
+    float toastAge = 0.f;       // seconds since the toast started
     float notifOpen = 0.f;      // 0..1: the notification list is sliding over the slides
     const std::vector<NotifLine>* notifs = nullptr;
     float notifScroll = 0.f;    // first visible row (fractional)
@@ -226,6 +251,7 @@ struct Scene {
 
 class Renderer {
 public:
+    float MeasureIdleLyric(const std::wstring& t);  // single-line width of a lyric in the idle-pill font; 0 before the renderer exists
     ~Renderer() { Release(); }
 
     bool Init(HWND hwnd, int dpi);
@@ -244,9 +270,10 @@ private:
                   float rot = 0.f, float ox = 12.f, float oy = 12.f);  // rot: radians about (ox, oy) in 24-grid units
     bool EnsureGlow();
     void AccentGlow(float cx, float cy, float rx, float ry, const float* c, float alpha);
+    void DrawTimerSlide(const Scene& s, float L, float w, float a);
     void IdleLyricLine(const std::wstring& t, float x0, float x1, float h, float yOff, float a);
     void EnsureArt(const MediaInfo& m);
-    void DrawVinyl(const MediaInfo& m, float cx, float cy, float R, float deg, float a);
+    void DrawVinyl(const MediaInfo& m, float cx, float cy, float R, float deg, float a, float swap = 1.f);
     void DrawArt(const MediaInfo& m, float x, float y, float size, float radius, float a);
     void DrawMusicSlide(const Scene& s, float L, float w, float a);
     void DrawClock(float x0, float x1, float y0, float y1, const std::wstring& cur, const std::wstring& prev, float roll, float a,
@@ -285,6 +312,8 @@ private:
     Ptr<ID2D1Bitmap1> artBmp_;
     Ptr<ID2D1BitmapBrush1> artBrush_;
     uint32_t artGen_ = 0xFFFFFFFFu;
+    Ptr<ID2D1BitmapBrush1> oldArtBrush_;  // the label before the last track change
+    int oldArtW_ = 0, artWCur_ = 0;
     Ptr<ID2D1Bitmap1> noise_;
     Ptr<ID2D1BitmapBrush1> noiseBrush_;
     Ptr<ID2D1RadialGradientBrush> glowBrush_;  // warm orange, centre -> clear
