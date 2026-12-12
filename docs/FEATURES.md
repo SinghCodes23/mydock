@@ -249,3 +249,23 @@ The Windows menu kept drawing its light 1 px frame and square corners. All right
 
 ## Round 10: Copied toast
 - Badge pops with a slight overshoot, the tick draws itself, a ring of light blooms outward, "Copied" slides in, then a grey peek of what was copied (or "Image WxH"). Tinted with the album colour while music plays.
+
+## Round 11: tidy pill
+- **One thing at a time**: while the idle pill opens or closes only the clock shows. The files tray, timer mark and mic dot appear only once it has settled, and step aside for a toast, a notification banner or the time's-up alert. Plain "mydock" no longer shows behind the alert, and the clock label no longer flashes when a music pill expands.
+- **Priority**: while the time's-up alert is showing, banners and toasts wait (notifications stay in the bell list).
+- **Glow**: all soft lights are clipped to the pill outline (no square leaking past the corners). The notification glow takes the album colour while music plays, orange otherwise.
+- **Copied toast**: two lines, "Copied" over a grey peek (or "Image · W×H"), left-aligned.
+- **Mute**: the speaker folds into the slashed speaker with a small squeeze; the slider fill glides.
+- **Clock icon**: a thin ring around it shows the time left (timer) or the minute sweeping round (stopwatch); amber when low or time's up. The shelf's filled style is thinner so the tray shape reads; the idle tray icon got a finer stroke and a soft light behind it.
+
+## Round 12 - notification listener
+`NotifListener` (own STA thread, event-driven, no polling) reads toasts via UserNotificationListener and posts `WM_APP+23`; window dedupes (8 s), applies `notifRules`, feeds `AddNotification`. Package identity from `package/` (sparse, embedded `msix` manifest).
+
+## Round 13
+Focus mode = `tmMode_ 2` reusing the countdown (`FocusAdvance`, `SetTmMode`); `FocusQuiet()` feeds `NotifDnd()`. Icons snapped to device pixels in `DrawIcon`; `IconKind::Shelf`; `Scene.shelfPop`, `batPct/batAc`, `tmSegPos`.
+
+## Round 14
+`Launcher.h/.cpp` (index of shell:AppsFolder + Recent .lnk on a short background thread, fuzzy ranking, calculator + units, typed commands). Window side: `editMode_ == 4`, `launchOpen_/launchA_`, `OpenLauncher/CloseLauncher/LauncherQuery/LauncherKey/LauncherRun/LauncherCommand`; `Renderer::DrawLauncher`; hotkey id 4 (`launcherHotkey`, default Alt+Space); `launcherRecent` in config.
+
+## Round 14b
+`FileSearch` (WinRT StorageFolder query on the Windows Search index, debounced, own MTA thread, `WM_APP+25`). Launcher pill = `kLnW` wide, `LnHeight()` tall, 7 visible rows (`LauncherSelect` keeps the selection in view). Underglow drawn unclipped; `UpdateRegion` widens the window region while it is up. `kWinH` 190 -> 350. `Spring::eps/epsV` (slides settle at 0.0007 units).

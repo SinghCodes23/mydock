@@ -3,6 +3,7 @@
 #include <shcore.h>
 #include <wincodec.h>
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Media.Control.h>
 #include <winrt/Windows.Media.h>
 #include <winrt/Windows.Storage.Streams.h>
@@ -11,6 +12,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cwctype>
+#include <utility>
 #include <mutex>
 #include <thread>
 
@@ -72,6 +75,34 @@ uint32_t AccentOf(const std::vector<uint8_t>& px) {
     return (q(cr) << 16) | (q(cg) << 8) | q(cb);
 }
 
+std::wstring LowerW(std::wstring s) {
+    for (auto& ch : s) ch = (wchar_t)towlower(ch);
+    return s;
+}
+
+// "Spotify.exe" / "Pkg_hash!Spotify" / "MSEdge" / a browser's hex id -> a short name for a pill
+std::wstring AppLabel(std::wstring id) {
+    const size_t bang = id.rfind(L'!');
+    if (bang != std::wstring::npos) id = id.substr(bang + 1);
+    const size_t slash = id.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) id = id.substr(slash + 1);
+    std::wstring l = LowerW(id);
+    if (l.size() > 4 && l.compare(l.size() - 4, 4, L".exe") == 0) { id.erase(id.size() - 4); l.erase(l.size() - 4); }
+    if (l == L"msedge") return L"Edge";
+    if (l == L"chrome") return L"Chrome";
+    if (l.find(L"brave") != std::wstring::npos) return L"Brave";
+    if (l.find(L"firefox") != std::wstring::npos) return L"Firefox";
+    if (l.find(L"spotify") != std::wstring::npos) return L"Spotify";
+    if (l.find(L"opera") != std::wstring::npos) return L"Opera";
+    if (l.find(L"vivaldi") != std::wstring::npos) return L"Vivaldi";
+    if (l.size() >= 12 && std::all_of(l.begin(), l.end(), [](wchar_t ch) { return iswxdigit(ch) != 0; })) return L"Firefox";  // its id is a hex string
+    const size_t dot = id.rfind(L'.');
+    if (dot != std::wstring::npos && dot + 1 < id.size()) id = id.substr(dot + 1);
+    if (id.size() > 14) id.resize(14);
+    if (!id.empty()) id[0] = (wchar_t)towupper(id[0]);
+    return id;
+}
+
 int64_t ToMs(winrt::Windows::Foundation::TimeSpan t) {
     return std::chrono::duration_cast<std::chrono::milliseconds>(t).count();
 }
@@ -92,7 +123,12 @@ struct MediaSession::Impl {
     std::atomic<int> refreshes{0};
     GlobalSystemMediaTransportControlsSessionManager mgr{nullptr};
     GlobalSystemMediaTransportControlsSession cur{nullptr};
-    winrt::event_token tkSess{}, tkProps{}, tkPlay{}, tkTime{};
+    winrt::event_token tkSess{}, tkProps{}, tkPlay{}, tkTime{}, tkList{};
+    std::wstring pick;                                  // the player the user chose ("" = Windows' current one); under `work`
+    std::vector<GlobalSystemMediaTransportControlsSession> all;  // every listed player, for their play/pause buttons; under ctlMu
+    std::vector<std::pair<GlobalSystemMediaTransportControlsSession, winrt::event_token>> subs;  // play-state watchers on each; under `work`
+    mutable std::mutex srcMu;
+    std::vector<MediaSource> sources;
     std::wstring trackKey;
 
     GlobalSystemMediaTransportControlsSession Ctl() {
@@ -195,6 +231,54 @@ struct MediaSession::Impl {
         RefreshLocked(props);
     }
 
+    // The list of players (call with `work` held).
+    void RebuildSourcesLocked() {
+        std::vector<MediaSource> out;
+        std::vector<GlobalSystemMediaTransportControlsSession> sess;
+        for (auto& p : subs) {
+            try { p.first.PlaybackInfoChanged(p.second); } catch (winrt::hresult_error const&) {}
+        }
+        subs.clear();
+        std::wstring curId;
+        try { if (cur) curId = cur.SourceAppUserModelId().c_str(); } catch (winrt::hresult_error const&) {}
+        try {
+            for (auto const& s : mgr.GetSessions()) {
+                MediaSource m;
+                m.id = s.SourceAppUserModelId().c_str();
+                try {
+                    auto mp = s.TryGetMediaPropertiesAsync().get();
+                    m.title = mp.Title().c_str();
+                    m.artist = mp.Artist().c_str();
+                } catch (winrt::hresult_error const&) {}
+                try { m.playing = s.GetPlaybackInfo().PlaybackStatus() == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing; } catch (winrt::hresult_error const&) {}
+                if (m.title.empty()) continue;
+                m.app = AppLabel(m.id);
+                m.selected = !curId.empty() && m.id == curId;
+                out.push_back(std::move(m));
+                sess.push_back(s);
+                subs.emplace_back(s, s.PlaybackInfoChanged([this](auto&&, auto&&) { RebuildSources(); }));
+            }
+        } catch (winrt::hresult_error const& e) {
+            lastHr = (int32_t)e.code().value;
+        }
+        {
+            std::lock_guard<std::mutex> g(ctlMu);
+            all = std::move(sess);
+        }
+        {
+            std::lock_guard<std::mutex> g(srcMu);
+            sources = std::move(out);
+        }
+    }
+
+    void RebuildSources() {
+        {
+            std::lock_guard<std::mutex> g(work);
+            RebuildSourcesLocked();
+        }
+        if (owner && !pending.exchange(true)) PostMessageW(owner, WM_MEDIA, 0, 0);
+    }
+
     void Attach() {
         std::lock_guard<std::mutex> g(work);
         try {
@@ -206,7 +290,12 @@ struct MediaSession::Impl {
         } catch (winrt::hresult_error const&) {}
         cur = nullptr;
         try {
-            cur = mgr.GetCurrentSession();
+            if (!pick.empty()) {  // the player the user chose, as long as it is still there
+                for (auto const& s : mgr.GetSessions())
+                    if (pick == s.SourceAppUserModelId().c_str()) { cur = s; break; }
+                if (!cur) pick.clear();
+            }
+            if (!cur) cur = mgr.GetCurrentSession();
             stage = cur ? 2 : 3;
             if (cur) {
                 tkProps = cur.MediaPropertiesChanged([this](auto&&, auto&&) { Refresh(true); });
@@ -222,6 +311,7 @@ struct MediaSession::Impl {
             ctl = cur;
         }
         trackKey.clear();
+        RebuildSourcesLocked();
         RefreshLocked(true);
     }
 
@@ -230,7 +320,14 @@ struct MediaSession::Impl {
         try {
             mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
             stage = 1;
-            tkSess = mgr.CurrentSessionChanged([this](auto&&, auto&&) { Attach(); });
+            tkSess = mgr.CurrentSessionChanged([this](auto&&, auto&&) {  // something new took over: follow it
+                {
+                    std::lock_guard<std::mutex> g(work);
+                    pick.clear();
+                }
+                Attach();
+            });
+            tkList = mgr.SessionsChanged([this](auto&&, auto&&) { Attach(); });
             Attach();
             WaitForSingleObject(stopEv, INFINITE);
             std::lock_guard<std::mutex> g(work);
@@ -241,6 +338,9 @@ struct MediaSession::Impl {
                     cur.TimelinePropertiesChanged(tkTime);
                 }
                 mgr.CurrentSessionChanged(tkSess);
+                mgr.SessionsChanged(tkList);
+                for (auto& p : subs) p.first.PlaybackInfoChanged(p.second);
+                subs.clear();
             } catch (winrt::hresult_error const&) {}
             cur = nullptr;
             mgr = nullptr;
@@ -307,4 +407,33 @@ void MediaSession::SetRepeat(int mode) {
 void MediaSession::SeekMs(int64_t ms) {
     auto c = p_->Ctl();
     try { if (c) (void)c.TryChangePlaybackPositionAsync(ms * 10000); } catch (winrt::hresult_error const&) {}
+}
+
+std::vector<MediaSource> MediaSession::Sources() {
+    std::lock_guard<std::mutex> g(p_->srcMu);
+    return p_->sources;
+}
+
+void MediaSession::Select(const std::wstring& id) {
+    {
+        std::lock_guard<std::mutex> g(p_->work);
+        p_->pick = id;
+    }
+    std::thread([this] {  // Attach waits on WinRT calls, which the UI thread must not do
+        try { winrt::init_apartment(winrt::apartment_type::multi_threaded); } catch (...) {}
+        p_->Attach();
+    }).detach();
+}
+
+void MediaSession::PlayPauseSource(const std::wstring& id) {
+    GlobalSystemMediaTransportControlsSession s{nullptr};
+    {
+        std::lock_guard<std::mutex> g(p_->ctlMu);
+        for (auto const& x : p_->all) {
+            try {
+                if (id == x.SourceAppUserModelId().c_str()) { s = x; break; }
+            } catch (winrt::hresult_error const&) {}
+        }
+    }
+    try { if (s) (void)s.TryTogglePlayPauseAsync(); } catch (winrt::hresult_error const&) {}
 }

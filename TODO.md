@@ -48,7 +48,7 @@ PR by writing `Fixes #12` in the PR description.
 ## Phase 4
 - [ ] QuickLauncher (`Alt+Space`)
 - [x] Timer and stopwatch (Clock & Timer slide)
-- [ ] Pomodoro (+ Focus Assist toggle)
+- [x] Pomodoro / Focus (built: Focus tab, silences banners while a block runs)
 - [x] Timer mark on the music idle pill
 - [ ] Windows / Phone Link notification banners
 
@@ -83,3 +83,17 @@ One arbiter decides who owns the pill. Order, highest first:
 - [ ] Nothing interrupts the user's own action (dragging a file, typing a time)
 - [ ] A notification during a song change waits for the slide (under a second)
 - [ ] Premium "Copied" toast (see discussion)
+
+## Start with Windows / uninstall entry (to decide)
+- [ ] Start-with-Windows option in settings (currently starts at logon)
+- [ ] Listing in Settings > Apps (an installer or a registered uninstall entry)
+
+- Notifications: in-notch menu to set Show/Bell/Mute per app (today: config.json only); optionally silence Windows' own banners (untested); prefer desktop app over Phone Link when deduping; notification badge colour; user's 2-3 improvements.
+
+- Launcher v2: direct Windows Search results in the notch (today: recent files + a hand-off), pinned apps (right-click Pin), per-result quick actions, currency/time-zone answers, hover selection.
+- Shelf slide layout pass (tiles vs. nav icons, scroll line) - waiting for details.
+
+## Still queued
+- Launcher: drag a result onto the shelf (needs the launcher to stay open while dragging).
+- Notification grouping per app (one row with a count), per-app Show/Bell/Mute menu in the notch, per-app preview override, waiting notifications at start, click opens the right chat.
+- Control app: slide manager, hotkeys, appearance (Phase 5 continues).

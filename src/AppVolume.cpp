@@ -120,56 +120,16 @@ float AppMeter::Peak() const {
     return best;
 }
 
-// ---- bring the playing app forward
-namespace {
-struct FrontCtx {
-    std::wstring exe, hint;
-    HWND first = nullptr, hinted = nullptr;
-};
-BOOL CALLBACK FrontEnum(HWND h, LPARAM l) {
-    auto* c = reinterpret_cast<FrontCtx*>(l);
-    if (!IsWindowVisible(h) || GetWindow(h, GW_OWNER) || (GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)) return TRUE;
-    wchar_t title[512] = {};
-    if (GetWindowTextW(h, title, (int)std::size(title)) == 0) return TRUE;
-    DWORD pid = 0;
-    GetWindowThreadProcessId(h, &pid);
-    if (ProcessExe(pid) != c->exe) return TRUE;
-    if (!c->first) c->first = h;
-    if (!c->hint.empty() && !c->hinted) {
-        std::wstring t = title;
-        for (auto& ch : t) ch = (wchar_t)towlower(ch);
-        if (t.find(c->hint) != std::wstring::npos) c->hinted = h;
-    }
-    return TRUE;
-}
-}  // namespace
-
-bool AppBringToFront(const std::wstring& appId, const std::wstring& hint) {
-    if (appId.empty()) return false;
-    FrontCtx c;
-    c.exe = ExeFromAppId(appId);
-    c.hint = hint;
-    for (auto& ch : c.hint) ch = (wchar_t)towlower(ch);
-    EnumWindows(FrontEnum, reinterpret_cast<LPARAM>(&c));
-    HWND w = c.hinted ? c.hinted : c.first;
-    if (!w) return false;
-    if (IsIconic(w)) ShowWindow(w, SW_RESTORE);
-    const HWND fg = GetForegroundWindow();
-    const DWORD fgThread = fg ? GetWindowThreadProcessId(fg, nullptr) : 0, me = GetCurrentThreadId();
-    const bool attached = fgThread && fgThread != me && AttachThreadInput(me, fgThread, TRUE);  // the notch never owns the foreground
-    AllowSetForegroundWindow(ASFW_ANY);
-    BringWindowToTop(w);
-    if (!SetForegroundWindow(w)) {
-        keybd_event(VK_MENU, 0, 0, 0);
-        keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
-        SetForegroundWindow(w);
-    }
-    if (attached) AttachThreadInput(me, fgThread, FALSE);
-    return true;
-}
-
 // ---- microphone
 namespace {
+bool DefaultSpeakers(ComPtr<IAudioEndpointVolume>& ev) {
+    ComPtr<IMMDeviceEnumerator> en;
+    ComPtr<IMMDevice> dev;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en)))) return false;
+    if (FAILED(en->GetDefaultAudioEndpoint(eRender, eMultimedia, &dev)) || !dev) return false;
+    return SUCCEEDED(dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(ev.GetAddressOf()))) && ev;
+}
+
 bool DefaultMic(ComPtr<IMMDevice>& dev) {
     ComPtr<IMMDeviceEnumerator> en;
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en)))) return false;
@@ -211,4 +171,32 @@ bool MicToggleMute() {
     BOOL mute = FALSE;
     if (FAILED(dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(ev.GetAddressOf()))) || FAILED(ev->GetMute(&mute))) return false;
     return SUCCEEDED(ev->SetMute(!mute, nullptr));
+}
+
+SysVol SysVolumeGet() {
+    SysVol r;
+    ComPtr<IAudioEndpointVolume> ev;
+    if (!DefaultSpeakers(ev)) return r;
+    float l = 0.f;
+    BOOL m = FALSE;
+    if (FAILED(ev->GetMasterVolumeLevelScalar(&l))) return r;
+    ev->GetMute(&m);
+    r.ok = true;
+    r.level = l;
+    r.muted = m != FALSE;
+    return r;
+}
+
+bool SysVolumeSet(float level) {
+    ComPtr<IAudioEndpointVolume> ev;
+    if (!DefaultSpeakers(ev)) return false;
+    ev->SetMute(FALSE, nullptr);
+    return SUCCEEDED(ev->SetMasterVolumeLevelScalar(std::clamp(level, 0.f, 1.f), nullptr));
+}
+
+bool SysMuteToggle() {
+    ComPtr<IAudioEndpointVolume> ev;
+    BOOL m = FALSE;
+    if (!DefaultSpeakers(ev) || FAILED(ev->GetMute(&m))) return false;
+    return SUCCEEDED(ev->SetMute(!m, nullptr));
 }

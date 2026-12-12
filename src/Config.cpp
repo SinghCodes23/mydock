@@ -231,17 +231,27 @@ void ReadExeList(const JVal& root, const char* k, std::vector<std::wstring>& dst
         if (e.t == JVal::Str && !e.s.empty()) dst.push_back(Lower(FromUtf8(e.s)));
 }
 
+void ReadStrList(const JVal& root, const char* k, std::vector<std::wstring>& dst) {  // keeps the case (paths, app ids)
+    auto* v = root.Get(k);
+    if (!v || v->t != JVal::Arr) return;
+    dst.clear();
+    for (auto& e : v->a)
+        if (e.t == JVal::Str && !e.s.empty()) dst.push_back(FromUtf8(e.s));
+}
+
 }  // namespace
 
 // ------------------------------------------------------------------- Config
 Config::Config() {
-    browserExes = {L"chrome.exe", L"msedge.exe", L"brave.exe", L"firefox.exe", L"zen.exe"};
+    browserExes = {L"chrome.exe", L"msedge.exe", L"brave.exe", L"firefox.exe", L"zen.exe", L"opera.exe", L"opera_gx.exe", L"vivaldi.exe",
+                   L"arc.exe", L"comet.exe", L"dia.exe", L"chromium.exe", L"thorium.exe", L"waterfox.exe", L"librewolf.exe", L"floorp.exe",
+                   L"duckduckgo.exe", L"iron.exe", L"yandex.exe", L"maxthon.exe"};
     mediaExes = {L"vlc.exe", L"mpv.exe", L"wmplayer.exe", L"potplayermini64.exe",
                  L"potplayermini.exe", L"mpc-hc64.exe", L"mpc-hc.exe", L"mpc-be64.exe",
                  L"video.ui.exe", L"spotify.exe"};
     clipExcludeExes = {L"keepass.exe", L"keepassxc.exe", L"1password.exe", L"bitwarden.exe", L"lastpass.exe",
                        L"dashlane.exe", L"enpass.exe", L"nordpass.exe", L"roboform.exe"};
-    slides = {{L"clipboard", true}, {L"music", true}, {L"controls", true}, {L"launcher", true}, {L"clock", true}};
+    slides = {{L"clipboard", true}, {L"music", true}, {L"controls", true}, {L"clock", true}};
 }
 
 std::vector<std::wstring> Config::EnabledSlides() const {
@@ -289,7 +299,12 @@ bool Config::Load() {
     ReadInt(root, "hoverDelayMs", c.hoverDelayMs, 100, 500);
     ReadBool(root, "browserClickThrough", c.browserClickThrough);
     ReadBool(root, "gameDormantMode", c.gameDormantMode);
-    ReadExeList(root, "browserExes", c.browserExes);
+    {   // a saved list from an older version must not hide browsers added since: keep the saved ones and add the new defaults
+        const std::vector<std::wstring> defaults = c.browserExes;
+        ReadExeList(root, "browserExes", c.browserExes);
+        for (const auto& d : defaults)
+            if (std::find(c.browserExes.begin(), c.browserExes.end(), d) == c.browserExes.end()) c.browserExes.push_back(d);
+    }
     ReadExeList(root, "mediaExes", c.mediaExes);
     ReadExeList(root, "gameExes", c.gameExes);
     ReadBool(root, "showLyricsOnMinimizedDock", c.showLyricsOnMinimizedDock);
@@ -303,6 +318,19 @@ bool Config::Load() {
     ReadStr(root, "hideHotkey", c.hideHotkey);
     ReadStr(root, "lyricsHotkey", c.lyricsHotkey);
     ReadExeList(root, "clipExcludeExes", c.clipExcludeExes);
+    ReadExeList(root, "notifRules", c.notifRules);
+    ReadStrList(root, "searchFolders", c.searchFolders);
+    ReadStrList(root, "webPrefixes", c.webPrefixes);
+    // launcherLearn / launcherRecent live in memory only: what you open and type is never written to disk
+    ReadStrList(root, "launcherPins", c.launcherPins);
+    if (c.launcherPins.size() > 12) c.launcherPins.resize(12);
+    ReadBool(root, "notifListen", c.notifListen);
+    ReadInt(root, "mediaStaleMin", c.mediaStaleMin, 0, 720);
+    ReadInt(root, "notifPreview", c.notifPreview, 0, 2);
+    ReadBool(root, "phoneLinkQuiet", c.phoneLinkQuiet);
+    ReadInt(root, "focusWorkMin", c.focusWorkMin, 1, 180);
+    ReadInt(root, "focusBreakMin", c.focusBreakMin, 1, 60);
+    ReadInt(root, "focusLongMin", c.focusLongMin, 1, 120);
     ReadInt(root, "monitorIndex", c.monitorIndex, 0, 15);
     ReadInt(root, "offsetX", c.offsetX, -4000, 4000);
     ReadStr(root, "theme", c.theme);
@@ -310,6 +338,7 @@ bool Config::Load() {
     ReadBool(root, "idleClock", c.idleClock);
     ReadBool(root, "clock24h", c.clock24h);
     ReadBool(root, "trayIcon", c.trayIcon);
+    ReadBool(root, "gameBoost", c.gameBoost);
 
     if (auto* sl = root.Get("slides"); sl && sl->t == JVal::Arr) {
         std::vector<SlideEntry> out;
@@ -329,6 +358,7 @@ bool Config::Load() {
         for (auto& d : c.slides)
             if (std::none_of(out.begin(), out.end(), [&](auto& x) { return x.id == d.id; }))
                 out.push_back(d);
+        out.erase(std::remove_if(out.begin(), out.end(), [](const SlideEntry& x) { return x.id == L"launcher"; }), out.end());  // the launcher is no slide any more: it opens from the corner icon / Alt+Space
         c.slides = std::move(out);
     }
     *this = std::move(c);
@@ -363,12 +393,24 @@ bool Config::Save() const {
     j += "  \"hideHotkey\": " + Esc(hideHotkey) + ",\n";
     j += "  \"lyricsHotkey\": " + Esc(lyricsHotkey) + ",\n";
     j += "  \"clipExcludeExes\": " + StrList(clipExcludeExes) + ",\n";
+    j += "  \"notifRules\": " + StrList(notifRules) + ",\n";
+    j += "  \"searchFolders\": " + StrList(searchFolders) + ",\n";
+    j += "  \"webPrefixes\": " + StrList(webPrefixes) + ",\n";
+    j += "  \"launcherPins\": " + StrList(launcherPins) + ",\n";
+    j += "  \"focusWorkMin\": " + std::to_string(focusWorkMin) + ",\n";
+    j += "  \"focusBreakMin\": " + std::to_string(focusBreakMin) + ",\n";
+    j += "  \"focusLongMin\": " + std::to_string(focusLongMin) + ",\n";
+    j += "  \"notifPreview\": " + std::to_string(notifPreview) + ",\n";
+    j += "  \"mediaStaleMin\": " + std::to_string(mediaStaleMin) + ",\n";
+    j += std::string("  \"phoneLinkQuiet\": ") + (phoneLinkQuiet ? "true" : "false") + ",\n";
+    j += std::string("  \"notifListen\": ") + (notifListen ? "true" : "false") + ",\n";
     j += "  \"monitorIndex\": " + std::to_string(monitorIndex) + ",\n";
     j += "  \"offsetX\": " + std::to_string(offsetX) + ",\n";
     j += "  \"theme\": " + Esc(theme) + ",\n";
     j += std::string("  \"idleClock\": ") + B(idleClock) + ",\n";
     j += std::string("  \"clock24h\": ") + B(clock24h) + ",\n";
     j += std::string("  \"trayIcon\": ") + B(trayIcon) + ",\n";
+    j += std::string("  \"gameBoost\": ") + B(gameBoost) + ",\n";
     j += std::string("  \"uiSounds\": ") + B(uiSounds) + "\n}\n";
 
     std::wstring tmp = path + L".tmp";
@@ -386,4 +428,16 @@ bool Config::Save() const {
     return true;
 }
 
+}  // namespace mydock
+
+namespace mydock {
+std::vector<std::wstring> Config::EffectiveSearchFolders() const {
+    if (!searchFolders.empty()) return searchFolders;
+    std::vector<std::wstring> r;
+    for (const KNOWNFOLDERID* id : {&FOLDERID_Desktop, &FOLDERID_Documents, &FOLDERID_Downloads, &FOLDERID_Pictures, &FOLDERID_Videos, &FOLDERID_Music}) {
+        PWSTR p = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(*id, 0, nullptr, &p)) && p) { r.push_back(p); CoTaskMemFree(p); }
+    }
+    return r;
+}
 }  // namespace mydock

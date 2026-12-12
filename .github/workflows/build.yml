@@ -17,11 +17,18 @@ jobs:
       - name: Build (Release)
         run: cmake --build build --config Release
 
-      - name: Upload mydock.exe
+      - name: Stage mydock with the notification package files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory mydock-out | Out-Null
+          Copy-Item build/Release/mydock.exe, build/Release/mydock_control.exe mydock-out/
+          Copy-Item package/AppxManifest.xml, package/register.ps1, package/README.md mydock-out/
+
+      - name: Upload mydock
         uses: actions/upload-artifact@v4
         with:
           name: mydock-windows-x64
-          path: build/Release/mydock.exe
+          path: mydock-out
           if-no-files-found: error
 
       - name: Stage notification spike

@@ -1,4 +1,5 @@
-# Registers the sparse package that gives notiflistener.exe a package identity. Run from this folder (no admin needed).
+# Registers the sparse package that gives notiflistener.exe a package identity. Run from this folder.
+# The FIRST run needs an administrator PowerShell: Windows checks the machine certificate store.
 #   powershell -ExecutionPolicy Bypass -File .\register.ps1
 # Undo:  powershell -ExecutionPolicy Bypass -File .\register.ps1 -Remove
 param([switch]$Remove)
@@ -9,6 +10,7 @@ $pkgName = 'mydock.NotifSpike'
 if ($Remove) {
     Get-AppxPackage $pkgName | Remove-AppxPackage
     Get-ChildItem Cert:\CurrentUser\My, Cert:\CurrentUser\TrustedPeople | Where-Object Subject -eq 'CN=mydock-dev' | Remove-Item
+    try { Get-ChildItem Cert:\LocalMachine\TrustedPeople | Where-Object Subject -eq 'CN=mydock-dev' | Remove-Item } catch { Write-Warning 'Run from an administrator PowerShell to also remove the machine certificate.' }
     Write-Host 'Removed.'
     return
 }
@@ -30,6 +32,8 @@ if (-not $cert) {
 $cer = Join-Path $env:TEMP 'mydock-dev.cer'
 Export-Certificate -Cert $cert -FilePath $cer | Out-Null
 Import-Certificate -FilePath $cer -CertStoreLocation 'Cert:\CurrentUser\TrustedPeople' | Out-Null
+try { Import-Certificate -FilePath $cer -CertStoreLocation 'Cert:\LocalMachine\TrustedPeople' | Out-Null }
+catch { Write-Warning 'Could not trust the certificate machine-wide. Re-run this script once from an administrator PowerShell.' }
 
 # Stage, pack, sign
 $stage = Join-Path $env:TEMP 'mydock-notif-stage'

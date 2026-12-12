@@ -38,6 +38,23 @@ enum class IconKind {
     BatteryBolt,
     Hourglass,
     Stopwatch,
+    Shelf,
+    Mic,
+    Wifi,
+    Bluetooth,
+    Lock,
+    Gear,
+    Moon,
+    Gamepad,
+    Cup,
+    Headphones,
+    Bolt,
+    Chip,
+    Airplane,
+    Hotspot,
+    Captions,
+    Cast,
+    Project,
     Count
 };
 

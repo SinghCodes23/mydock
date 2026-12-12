@@ -27,6 +27,15 @@ struct MediaInfo {
     std::shared_ptr<const std::vector<uint8_t>> art;  // premultiplied BGRA, artW x artH
 };
 
+// One player Windows knows about (several can be open at once: Spotify and a browser tab, say).
+struct MediaSource {
+    std::wstring id;      // the source app's id
+    std::wstring app;     // a short readable name ("Spotify", "Brave")
+    std::wstring title, artist;
+    bool playing = false;
+    bool selected = false;  // the one the Music slide shows
+};
+
 class MediaSession {
 public:
     MediaSession();
@@ -40,6 +49,9 @@ public:
     void SeekMs(int64_t ms);
     void SetShuffle(bool on);
     void SetRepeat(int mode);
+    std::vector<MediaSource> Sources();                 // every player that has something loaded
+    void Select(const std::wstring& id);                // show this player ("" = follow what Windows calls current)
+    void PlayPauseSource(const std::wstring& id);       // play/pause any listed player without switching to it
     std::wstring Debug() const;  // "stage / last error / refresh count" for the Show FPS readout
 
 private:

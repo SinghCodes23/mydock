@@ -79,7 +79,6 @@ void ContextGuard::Stop() {
 }
 
 void ContextGuard::ApplyConfig(const Config& c) {
-    browserClickThrough_ = c.browserClickThrough;
     gameDormantMode_ = c.gameDormantMode;
     browsers_ = c.browserExes;
     media_ = c.mediaExes;
@@ -209,7 +208,7 @@ GuardState ContextGuard::Compute() {
         out.dnd = true;  // notifications are always suppressed while dormant
     } else if (covers && (isBrowser || isMedia)) {
         out.mode = ContextMode::FullscreenVideo;
-    } else if (isBrowser && browserClickThrough_) {
+    } else if (isBrowser) {
         out.mode = ContextMode::BrowserClickThrough;
     } else {
         out.mode = ContextMode::Normal;

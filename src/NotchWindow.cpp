@@ -3,6 +3,10 @@
 #include "AppLaunch.h"
 #include "AppVolume.h"
 #include "PopupMenu.h"
+#include "Radios.h"
+#include "Convert.h"
+#include "Currency.h"
+#include "SysControl.h"
 
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -11,6 +15,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <ctime>
 #include <memory>
 
 #include "Util.h"
@@ -36,8 +41,29 @@ constexpr float kToastExt = 42.f;   // DIPs the idle pill grows on each side for
 constexpr float kMiniSec = 4.0f;
 constexpr UINT_PTR IDT_DND = 8;    // ends a timed Do Not Disturb
 constexpr UINT WM_TRAY = WM_APP + 20;
+static NotchWindow* g_hookSelf = nullptr;  // the notch the low-level mouse hook talks to
+constexpr UINT_PTR IDT_MICRO = 22;      // the cursor has rested on the browser sliver: hover opens it, otherwise it swells
+constexpr UINT_PTR IDT_PASSTHRU = 21;   // restores the notch after a click was handed to the window underneath
+constexpr UINT_PTR IDT_CTRL = 20;        // Control Center slide: live CPU / RAM, once a second while it is on screen
+constexpr UINT_PTR IDT_PASTE = 19;       // paste into the app the launcher was opened from
+constexpr UINT_PTR IDT_PLHOLD = 17;      // held Phone Link copies are released
+constexpr UINT_PTR IDT_NOTIFRESTART = 18;  // re-subscribe to notifications a few seconds after waking from sleep
+constexpr UINT_PTR IDT_LAUNCHCONF = 16;  // a pending "press Enter again" runs out
+constexpr UINT WM_FILEHITS = WM_APP + 25;  // file search answered
+constexpr UINT WM_QUIT_APP = WM_APP + 32;  // the settings app asks mydock to quit (same as the tray's Quit)
+constexpr UINT WM_CURRENCY = WM_APP + 31;  // a currency rate arrived (wparam 1 ok, lparam = new std::wstring*: result line or reason)
+constexpr UINT WM_CONVERT = WM_APP + 30;  // a file conversion finished (wparam 1 ok, lparam = new std::wstring*: output path or reason)
+constexpr UINT WM_BRIGHT = WM_APP + 29;  // brightness worker answered (wparam = percent + 1, 0 = no controllable screen)
+constexpr UINT WM_RADIO = WM_APP + 28;  // Wi-Fi / Bluetooth worker finished (see Radios.h)
+constexpr UINT WM_RELOAD_CONFIG = WM_APP + 27;  // the settings app saved: re-read the live-applicable settings
+constexpr UINT WM_ICONREADY = WM_APP + 26;  // a launcher icon finished loading (lparam = IconDone*)
+constexpr UINT WM_LAUNCHIDX = WM_APP + 24;  // the launcher's app index finished (re-run the query)
+constexpr int kHotkeyMic = 5;                // RegisterHotKey id: mute / unmute the microphone
+constexpr int kHotkeyLauncher = 4;           // RegisterHotKey id: the launcher (Alt+Space)
+constexpr UINT WM_NOTIF = WM_APP + 23;  // a notification read by NotifListener (lparam = NotifMsg*)
 constexpr float kRollSec = 0.38f;
-constexpr float kBannerExt = 34.f;     // DIPs the idle pill grows on each side for a notification preview
+constexpr float kBannerExt = 34.f;
+constexpr float kBannerCardW = 352.f;  // the preview card: logo, sender, up to two lines of the message     // DIPs the idle pill grows on each side for a notification preview
 constexpr UINT_PTR IDT_HINT = 5;
 constexpr float kPadPx = 0.66f;        // DIPs of shelf scroll per wheel unit (79 DIP tile per 120)
 constexpr UINT_PTR IDT_HOVER_IN = 2;
@@ -47,8 +73,7 @@ constexpr int kHotkeyLyrics = 3;     // RegisterHotKey id: lyrics on / off
 constexpr int kHotkeyHide = 2;       // RegisterHotKey id: hides / shows the whole notch
 constexpr UINT_PTR IDT_TIMER = 15;       // 200 ms while a timer / stopwatch runs
 constexpr UINT_PTR IDT_MIC = 14;         // 2.5 s: is an app capturing the mic, and is it muted
-constexpr UINT_PTR IDT_MEDIASTALE = 13;  // 30 minutes paused: forget the media
-constexpr UINT kMediaStaleMs = 30u * 60u * 1000u;
+constexpr UINT_PTR IDT_MEDIASTALE = 13;  // everything paused for the set time (default 10 min): the Music slide steps aside
 constexpr int kHotkeyClipboard = 1;  // RegisterHotKey id: opens the clipboard slide
 constexpr UINT kCollapseDebounceMs = 300;
 constexpr float kPullMax = 40.f;        // rubber-band asymptote (DIP)
@@ -77,7 +102,7 @@ bool Spring::Step(float dt) {
         v += (-k * (x - t) - c * v) * h;
         x += v * h;
     }
-    if (std::fabs(x - t) < 0.05f && std::fabs(v) < 0.5f) {
+    if (std::fabs(x - t) < eps && std::fabs(v) < epsV) {
         Snap();
         return false;
     }
@@ -109,6 +134,9 @@ bool NotchWindow::Create(HINSTANCE hi, const Config& cfg) {
     sop_.k = 260.f; sop_.z = 1.f;
     sslide_.k = 370.f; sslide_.z = 0.988f;
     sview_.k = 370.f; sview_.z = 0.988f;
+    // these two move in whole-slide units (one unit = a few hundred pixels): the default 0.05 snap threshold was a visible jump
+    sslide_.eps = sview_.eps = 0.0007f;
+    sslide_.epsV = sview_.epsV = 0.02f;
     sview_.x = sview_.t = 2.f;
     sext_.k = 520.f; sext_.z = 1.009f;
     sw_.x = sw_.t = IdleWidth();
@@ -131,6 +159,8 @@ bool NotchWindow::Create(HINSTANCE hi, const Config& cfg) {
     strip_.Create(hi, this, [this](StripEvent e) { OnStripEvent(e); });
     strip_.Place(monRc_, dpi_, cfg_.offsetX);
 
+    if (cfg_.notifListen) notifListener_.Start(hwnd_, WM_NOTIF);
+    launcher_.StartIndex(hwnd_, WM_LAUNCHIDX);  // a short background scan of Start-menu apps and recent files
     ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
     RenderNow();
     return true;
@@ -138,6 +168,7 @@ bool NotchWindow::Create(HINSTANCE hi, const Config& cfg) {
 
 void NotchWindow::Destroy() {
     if (!hwnd_) return;
+    if (mouseHook_) { UnhookWindowsHookEx(mouseHook_); mouseHook_ = nullptr; g_hookSelf = nullptr; }
     StopPump();
     KillTimer(hwnd_, IDT_ANIM);
     KillTimer(hwnd_, IDT_HOVER_IN);
@@ -145,11 +176,21 @@ void NotchWindow::Destroy() {
     if (editMode_) EndEdit(false);
     if (hotkeyOn_) UnregisterHotKey(hwnd_, kHotkeyClipboard);
     if (hideHotkeyOn_) UnregisterHotKey(hwnd_, kHotkeyHide);
+    if (micHotkeyOn_) UnregisterHotKey(hwnd_, kHotkeyMic);
     if (lyricsHotkeyOn_) UnregisterHotKey(hwnd_, kHotkeyLyrics);
+    if (launcherHotkeyOn_) UnregisterHotKey(hwnd_, kHotkeyLauncher);
     hotkeyOn_ = false;
     RemoveTray();
     KillTimer(hwnd_, IDT_CLOCK);
     KillTimer(hwnd_, IDT_DND);
+    notifListener_.Stop();
+    launcher_.Stop();
+    fileSearch_.Stop();
+    {
+        { std::lock_guard<std::mutex> g(iconMtx_); iconStop_ = true; }
+        iconCv_.notify_all();
+        if (iconTh_.joinable()) iconTh_.join();
+    }
     media_.Stop();
     KillTimer(hwnd_, IDT_MEDIA);
     KillTimer(hwnd_, IDT_VINYL);
@@ -173,6 +214,7 @@ void NotchWindow::ApplyConfig(const Config& cfg) {
         KillTimer(hwnd_, IDT_HOVER_IN);
         hoverArmed_ = false;
     }
+    if (cfg_.trayIcon) AddTray(); else RemoveTray();
     UpdateClickThrough();
     UpdateStrip();
     Retarget();
@@ -182,7 +224,7 @@ void NotchWindow::RebuildSlides() {
     // The clipboard slide (clipboard + file shelf) is always present: it is where staged files live.
     slideIds_.clear();
     for (auto& id : cfg_.EnabledSlides())
-        if (id != L"dock") slideIds_.push_back(id);
+        if (id != L"dock" && id != L"launcher") slideIds_.push_back(id);
     if (std::find(slideIds_.begin(), slideIds_.end(), L"clipboard") == slideIds_.end()) slideIds_.insert(slideIds_.begin(), L"clipboard");
     slideTitles_.clear();
     for (auto& id : slideIds_) slideTitles_.push_back(TitleFor(id));
@@ -239,12 +281,61 @@ void NotchWindow::TmReset() {
     if (tmAlert_) { TmDismiss(); }
     tmRunning_ = tmStarted_ = false;
     tmBaseMs_ = 0;
+    if (tmMode_ == 2) { focusPhase_ = 0; focusRound_ = 1; tmTotalMs_ = FocusLenMs(0); }  // Focus starts over from round 1
     tmRemainMs_ = tmTotalMs_;
     if (!tmAlert_) KillTimer(hwnd_, IDT_TIMER);
     TmTick();
 }
 
+int64_t NotchWindow::FocusLenMs(int phase) const {
+    const int m = phase == 0 ? cfg_.focusWorkMin : phase == 1 ? cfg_.focusBreakMin : cfg_.focusLongMin;
+    return (int64_t)std::max(1, m) * 60000;
+}
+
+// Moves Focus to its next block: focus -> break -> focus ... and a long break after the 4th round. `run` keeps it counting.
+void NotchWindow::FocusAdvance(bool run) {
+    bool finished = false;
+    if (focusPhase_ == 0) focusPhase_ = focusRound_ >= 4 ? 2 : 1;
+    else if (focusPhase_ == 1) { focusPhase_ = 0; ++focusRound_; }
+    else { focusPhase_ = 0; focusRound_ = 1; finished = true; }
+    tmTotalMs_ = tmRemainMs_ = FocusLenMs(focusPhase_);
+    tmDoneT_ = NowSec();  // a soft pulse on the digits
+    if (finished || !run) {
+        tmRunning_ = tmStarted_ = false;
+        if (!tmAlert_) KillTimer(hwnd_, IDT_TIMER);
+    } else {
+        tmEndTick_ = (int64_t)GetTickCount64() + tmRemainMs_;
+        tmRunning_ = tmStarted_ = true;
+        SetTimer(hwnd_, IDT_TIMER, 200, nullptr);
+    }
+    wchar_t b[48];
+    if (finished) wcscpy_s(b, L"Session complete");
+    else if (focusPhase_ == 0) swprintf_s(b, L"Focus · round %d", focusRound_);
+    else swprintf_s(b, L"%s · %d min", focusPhase_ == 2 ? L"Long break" : L"Break", (int)(tmTotalMs_ / 60000));
+    ShowToast(b, IconKind::Hourglass, false, 2.4f);
+    if (run && !(userDnd_ || guard_.dnd)) MessageBeep(MB_OK);
+}
+
+void NotchWindow::SetTmMode(int m) {
+    if (m == tmMode_ || m < 0 || m > 2) return;
+    if (tmRunning_) TmToggle();  // pause what was running
+    if (tmMode_ == 0) tmSavedTimerMs_ = tmTotalMs_;
+    const int old = tmMode_;
+    tmMode_ = m;
+    if (m == 2) {  // entering Focus: it borrows the countdown, starting from round 1
+        focusPhase_ = 0;
+        focusRound_ = 1;
+        tmStarted_ = false;
+        tmTotalMs_ = tmRemainMs_ = FocusLenMs(0);
+    } else if (old == 2) {  // leaving it: the plain timer comes back as it was set
+        tmStarted_ = false;
+        tmTotalMs_ = tmRemainMs_ = tmSavedTimerMs_;
+    }
+    TmTick();
+}
+
 void NotchWindow::TmTick() {
+    if (tmRunning_ && tmMode_ == 2 && (int64_t)GetTickCount64() >= tmEndTick_) FocusAdvance(true);  // a block ended: straight into the next
     if (tmRunning_ && tmMode_ == 0 && (int64_t)GetTickCount64() >= tmEndTick_) {  // the countdown reached zero
         tmRunning_ = tmStarted_ = false;
         tmRemainMs_ = tmTotalMs_;
@@ -252,6 +343,7 @@ void NotchWindow::TmTick() {
         tmAlert_ = true;
         tmDoneTick_ = (int64_t)GetTickCount64();
         SetTimer(hwnd_, IDT_TIMER, 200, nullptr);  // keeps the overtime counting
+        if (userHidden_) SetUserHidden(false);     // a finished timer outranks "hide the notch": you must see it
         if (mi_.playing) media_.PlayPause();       // the music stops when time is up
         if (!NotifDnd()) MessageBeep(MB_ICONEXCLAMATION);
     }
@@ -300,12 +392,13 @@ int NotchWindow::TmHit(int x, int y) const {
     float xl, yl;
     if (!ToPillLocal(x, y, xl, yl)) return 0;
     const float w = sw_.x, cx = w * 0.5f;
-    if (std::fabs(yl - kTmSegCy) <= kTmSegH * 0.5f + 3.f && std::fabs(xl - cx) <= kTmSegW * 0.5f) return xl < cx ? 10 : 11;
+    if (std::fabs(yl - kTmSegCy) <= kTmSegH * 0.5f + 3.f && std::fabs(xl - cx) <= kTmSegW * 0.5f) return 10 + std::clamp((int)((xl - (cx - kTmSegW * 0.5f)) / (kTmSegW / 3.f)), 0, 2);
     if (tmMode_ == 0 && !tmRunning_ && yl >= kTmDigY0 && yl <= kTmDigY1 && std::fabs(xl - cx) <= 90.f) return 4;  // the digits: type a time
     if (std::fabs(yl - kTmCtlY) <= 18.f) {
         if (std::fabs(xl - cx) <= 20.f) return 2;
         if (std::fabs(xl - TmCtlX(w, 0)) <= 31.f) return 1;
         if (tmMode_ == 0 && std::fabs(xl - TmCtlX(w, 2)) <= 31.f) return 3;
+        if (tmMode_ == 2 && std::fabs(xl - TmCtlX(w, 2)) <= 31.f) return 5;  // skip to the next block
     }
     if (tmMode_ == 0 && !tmStarted_ && !tmRunning_ && std::fabs(yl - kTmRowY) <= kTmChipH * 0.5f + 3.f)
         for (int i = 0; i < 4; ++i)
@@ -434,6 +527,7 @@ void NotchWindow::Expand() {
 
 void NotchWindow::Collapse() {
     if (!expanded_) return;
+    if (launchOpen_ || editMode_ == 4) { launchOpen_ = false; if (editMode_ == 4) EndEdit(false); }
     CloseNotifList();
     clipOpen_ = false;
     volOpen_ = false;
@@ -450,11 +544,16 @@ void NotchWindow::ArmCollapse() {
     if (hwnd_) SetTimer(hwnd_, IDT_HOVER_OUT, kCollapseDebounceMs, nullptr);
 }
 
+bool NotchWindow::MicroNow() const {
+    return guard_.mode == ContextMode::BrowserClickThrough && !dormant_ && !expanded_ && !hiding_ && !BannerWanted() && !ToastWanted() &&
+           !bannerWide_ && !toastWide_ && !dragActive_ && !pressing_ && !tmAlert_ && launchA_ < 0.004f && pull_ <= 0.f && !MiniShown() && editMode_ == 0;
+}
+
 float NotchWindow::TargetOpacity() const {
     if (dormant_ || hiding_) return 0.f;
     const bool active = expanded_ || dragActive_ || pressing_;
     switch (guard_.mode) {
-        case ContextMode::BrowserClickThrough: return active ? 1.f : 0.35f;
+        case ContextMode::BrowserClickThrough: return 1.f;
         case ContextMode::FullscreenVideo:     return (active || MiniWanted()) ? 1.f : 0.f;
         default:                               return 1.f;
     }
@@ -462,11 +561,15 @@ float NotchWindow::TargetOpacity() const {
 
 void NotchWindow::Retarget() {
     SyncLyricsOpen();  // the lyrics panel exists only while expanded on the Music slide with media
-    const float ext = expanded_ ? 0.f : bannerWide_ ? 2.f * kBannerExt : (toastWide_ && !MusicIdle()) ? 2.f * kToastExt : 0.f;  // over the music pill a toast stays inside its width
+    const bool card = !expanded_ && bannerWide_ && BannerCard();
+    const float ext = expanded_ ? 0.f : card ? std::max(2.f * kBannerExt, kBannerCardW - IdleWidth()) : bannerWide_ ? 2.f * kBannerExt : (toastWide_ && !MusicIdle()) ? 2.f * kToastExt : 0.f;  // over the music pill a toast stays inside its width
     float tw = expanded_ ? ExpandedW() : IdleWidth() + ext;
     miniHold_ = MiniWanted() || (miniHold_ && guard_.mode == ContextMode::FullscreenVideo && !expanded_ && sop_.x > 0.03f);
-    float th = expanded_ ? ExpandedH() : (MiniShown() ? 28.f : kIdleH);
+    float th = expanded_ ? ExpandedH() : card ? BannerCardH() : (MiniShown() ? 28.f : kIdleH);
     if (hiding_) { tw = IdleWidth() * 0.7f; th = kIdleH * 0.45f; }  // tuck away while fading
+    microNow_ = MicroNow();
+    if (!microNow_) { microGrown_ = false; microDwell_ = false; KillTimer(hwnd_, IDT_MICRO); }
+    else { tw = microGrown_ ? 112.f : 60.f; th = microGrown_ ? 9.f : 4.f; }  // a browser is in front: just a sliver on the top edge
     sext_.t = ext;
     if (!expanded_ && pull_ > 0.f) {
         th += pull_;
@@ -486,13 +589,39 @@ void NotchWindow::Retarget() {
     StartAnim();
 }
 
+LRESULT CALLBACK NotchWindow::MouseHook(int code, WPARAM w, LPARAM l) {
+    // Runs before Windows decides which window the press belongs to: the hole is open by the time it does.
+    if (code == HC_ACTION && g_hookSelf && (w == WM_LBUTTONDOWN || w == WM_RBUTTONDOWN || w == WM_MBUTTONDOWN))
+        g_hookSelf->BeginPassThrough(reinterpret_cast<MSLLHOOKSTRUCT*>(l)->pt);
+    return CallNextHookEx(nullptr, code, w, l);
+}
+
+void NotchWindow::BeginPassThrough(POINT pt) {
+    if (!hwnd_ || !clickThrough_ || expanded_) return;
+    RECT r{};
+    if (!GetWindowRect(hwnd_, &r) || !PtInRect(&r, pt)) return;
+    if (!passThru_) {
+        SetWindowRgn(hwnd_, CreateRectRgn(0, 0, 0, 0), FALSE);  // an empty window region: nothing here can be hit
+        passThru_ = true;
+    }
+    SetTimer(hwnd_, IDT_PASSTHRU, 40, nullptr);
+}
+
 void NotchWindow::UpdateClickThrough() {
     if (!hwnd_) return;
-    const bool modeWantsIt = guard_.mode == ContextMode::BrowserClickThrough ||
-                             guard_.mode == ContextMode::FullscreenVideo;
+    const bool modeWantsIt = guard_.mode == ContextMode::FullscreenVideo;  // browsers get the sliver instead (see MicroNow)
     const bool want = !dormant_ && modeWantsIt && !expanded_ && !dragActive_ && !pressing_ && !MiniWanted();  // the mini bell can be clicked
     if (want == clickThrough_) return;
     clickThrough_ = want;
+    if (want && !mouseHook_) {  // only while the notch is see-through
+        g_hookSelf = this;
+        mouseHook_ = SetWindowsHookExW(WH_MOUSE_LL, &NotchWindow::MouseHook, GetModuleHandleW(nullptr), 0);
+    } else if (!want && mouseHook_) {
+        UnhookWindowsHookEx(mouseHook_);
+        mouseHook_ = nullptr;
+        g_hookSelf = nullptr;
+        if (passThru_) { passThru_ = false; KillTimer(hwnd_, IDT_PASSTHRU); rgn_ = RECT{-1, -1, -1, -1}; UpdateRegion(); }
+    }
     LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
     ex = want ? (ex | WS_EX_TRANSPARENT) : (ex & ~(LONG_PTR)WS_EX_TRANSPARENT);
     SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex);
@@ -503,8 +632,7 @@ void NotchWindow::UpdateClickThrough() {
 }
 
 void NotchWindow::UpdateStrip() {
-    const bool want = !dormant_ && (guard_.mode == ContextMode::BrowserClickThrough ||
-                                    guard_.mode == ContextMode::FullscreenVideo);
+    const bool want = !dormant_ && guard_.mode == ContextMode::FullscreenVideo;
     strip_.Show(want);
     if (want) strip_.Raise();
 }
@@ -512,6 +640,7 @@ void NotchWindow::UpdateStrip() {
 void NotchWindow::ApplyGuard(const GuardState& gs) {
     guard_ = gs;
     if (!hwnd_) return;
+    if (gs.mode == ContextMode::Dormant && (launchOpen_ || editMode_ == 4)) { launchRestoreHidden_ = false; launchOpen_ = false; if (editMode_ == 4) EndEdit(false); }  // a fullscreen game starts: the launcher goes
     const bool nowDormant = gs.mode == ContextMode::Dormant || userHidden_;
     if (nowDormant && !dormant_) EnterDormant();
     else if (!nowDormant && dormant_) ExitDormant();
@@ -679,6 +808,22 @@ int NotchWindow::ClipSlide() const {
 
 // The Music slide with nothing playing is a small "home" notch: the time, day and date and the nav icons.
 // (No media code yet, so it is always the idle one; Phase 3 turns this off while something plays.)
+// Who owns the notch right now. THE PRIORITY LADDER (highest first); every state below yields to the ones above it:
+//   launcher > expanded view > finished-timer alert > fullscreen mini pill > toast (feedback for your own action)
+//   > notification card > now-playing pill > clock. A notification that arrives while something above it owns the notch
+//   is not lost: it is counted on the bell and waits in the list. "Show FPS" prints the current owner for bug reports.
+const wchar_t* NotchWindow::OwnerName() const {
+    if (launchOpen_) return L"launcher";
+    if (expanded_) return L"expanded";
+    if (dormant_) return L"dormant";
+    if (tmAlert_) return L"timer-alert";
+    if (MiniShown()) return L"mini";
+    if (ToastWanted()) return L"toast";
+    if (BannerWanted()) return L"notification";
+    if (MediaActive()) return L"music";
+    return L"clock";
+}
+
 bool NotchWindow::MusicIdle() const {
     // Paused keeps the pill too (record wound down, bars flat); 30 idle minutes later MediaActive() lets go of it.
     return MediaActive() && !expanded_ && !dormant_ && !MiniShown() && guard_.mode != ContextMode::FullscreenVideo;
@@ -729,18 +874,22 @@ void NotchWindow::UpdateLyricsIdx() {
         const int mid = (lo + hi) / 2;
         if (lyrLines_[(size_t)mid].ms <= pos) { idx = mid; lo = mid + 1; } else hi = mid - 1;
     }
+    // The player's clock is not exact: it can report a slightly older time than we had counted. A step back of under two
+    // seconds is that jitter, not a seek, so the line stays (otherwise lines flick back and forth, out of order).
+    if (!seekDrag_ && lyrIdx_ >= 0 && idx >= 0 && idx < lyrIdx_ && (size_t)lyrIdx_ < lyrLines_.size() && lyrLines_[(size_t)lyrIdx_].ms - pos < 2000) idx = lyrIdx_;
     if (idx != lyrIdx_ || (idx >= 0 && idleLyric_.empty())) {
         idleLyricPrev_ = idleLyric_;
         idleLyric_ = idx >= 0 ? lyrLines_[(size_t)idx].text : std::wstring();
         lyrChangeT_ = NowSec();
         FitIdleLyricWidth();
+        StartAnim();  // the roll must finish: without frames it can freeze half-way, with the line stuck too high
     }
     lyrIdx_ = idx;
 }
 
 void NotchWindow::FitIdleLyricWidth() {
-    // pill = text + art/bars margins (81 px); short lines tighten it, long ones stop at the cap and split in two
-    constexpr float kMin = 276.f, kMax = 346.f;
+    // pill = text + art/bars margins (81 px); short lines tighten it, long ones grow up to the cap, then wrap onto a second line
+    constexpr float kMin = 276.f, kMax = 404.f;
     float tw = rend_.MeasureIdleLyric(idleLyric_);
     float want = tw > 0.f ? std::clamp(tw + 81.f, kMin, kMax) : kMin;
     if (idleLyric_.empty() || tw <= 0.f) want = kMin;
@@ -820,6 +969,12 @@ int64_t NotchWindow::MediaPosMs() const {
     return std::max<int64_t>(0, p);
 }
 
+bool NotchWindow::AnyPlaying() const {
+    if (mi_.playing) return true;
+    for (const auto& m : msrc_) if (m.playing) return true;
+    return false;
+}
+
 int NotchWindow::MediaHit(int x, int y, float* frac) const {
     if (!expanded_ || !MediaActive() || slideIndex_ < 0 || slideIndex_ >= (int)slideIds_.size() || slideIds_[slideIndex_] != L"music") return 0;
     if (std::fabs(sslide_.x - (float)slideIndex_) > 0.05f) return 0;
@@ -841,6 +996,13 @@ int NotchWindow::MediaHit(int x, int y, float* frac) const {
         if (frac) *frac = std::clamp((xl - MediaBarX0()) / (MediaBarX1(pw) - MediaBarX0()), 0.f, 1.f);
         return 200;
     }
+    if (msrc_.size() > 1 && yl >= kMedSrcY - 2.f && yl <= kMedSrcY + kMedSrcH + 2.f) {  // the player pills: 400+i show it, 420+i play/pause it
+        const int n = (int)std::min<size_t>(3, msrc_.size());
+        for (int i = 0; i < n; ++i) {
+            const float x0 = MediaSrcX(pw, n, i), wd = MediaSrcW(pw, n);
+            if (xl >= x0 && xl <= x0 + wd) return (xl >= x0 + wd - 24.f ? 420 : 400) + i;
+        }
+    }
     if (xl >= kMedTextX - 8.f && xl <= pw - 52.f && yl >= 20.f && yl <= 50.f && !mi_.srcApp.empty()) return 300;  // title
     if (lyricsOpen_ && lyrAnim_ > 0.6f && lyrState_ == LyricsState::Ready && xl >= LyricsX0(pw) - 6.f && xl <= LyricsX1(w) + 6.f) {
         const int c = (int)std::floor(lyrScroll_ + 0.5f);
@@ -856,15 +1018,23 @@ int NotchWindow::MediaHit(int x, int y, float* frac) const {
 void NotchWindow::OnMediaChanged() {
     const MediaInfo prev = mi_;
     mi_ = media_.Get();
-    const bool visible = prev.active != mi_.active || prev.playing != mi_.playing || prev.title != mi_.title ||
+    const std::vector<MediaSource> prevSrc = msrc_;
+    msrc_ = media_.Sources();
+    bool srcChanged = prevSrc.size() != msrc_.size();
+    for (size_t i = 0; !srcChanged && i < msrc_.size(); ++i)
+        srcChanged = prevSrc[i].id != msrc_[i].id || prevSrc[i].playing != msrc_[i].playing || prevSrc[i].selected != msrc_[i].selected || prevSrc[i].title != msrc_[i].title;
+    const bool visible = srcChanged || prev.active != mi_.active || prev.playing != mi_.playing || prev.title != mi_.title ||
                          prev.artist != mi_.artist || prev.artGen != mi_.artGen || prev.canPlay != mi_.canPlay ||
                          prev.canNext != mi_.canNext || prev.canPrev != mi_.canPrev;
-    // paused for 30 minutes: the Music slide goes back to the clock until something plays again
-    if (mi_.playing || prev.title != mi_.title) {
+    // everything paused for a while (Settings: 2 / 5 / 10 / 30 minutes or never): the Music slide steps aside until something plays again
+    const bool anyPlaying = AnyPlaying();
+    if (anyPlaying || prev.title != mi_.title) {
         KillTimer(hwnd_, IDT_MEDIASTALE);
         if (mediaStale_) { mediaStale_ = false; Retarget(); }
     }
-    if (mi_.active && !mi_.playing && (prev.playing || prev.title != mi_.title || !prev.active)) SetTimer(hwnd_, IDT_MEDIASTALE, kMediaStaleMs, nullptr);
+    if (mi_.active && !anyPlaying && cfg_.mediaStaleMin > 0 && (anyPlayingPrev_ || prev.title != mi_.title || !prev.active))
+        SetTimer(hwnd_, IDT_MEDIASTALE, (UINT)cfg_.mediaStaleMin * 60u * 1000u, nullptr);
+    anyPlayingPrev_ = anyPlaying;
     if (prev.active && mi_.active && prev.title != mi_.title && !prev.title.empty()) {  // needle drop: old words leave, new arrive, the record flicks
         trkPrevTitle_ = prev.title;
         trkPrevArtist_ = prev.artist;
@@ -919,10 +1089,15 @@ bool NotchWindow::HomeIdle() const {
     return slideIndex_ >= 0 && slideIndex_ < (int)slideIds_.size() && slideIds_[slideIndex_] == L"music" && !notifOpen_ && !MediaActive();
 }
 float NotchWindow::ExpandedW() const {
+    if (launchOpen_) return kLnW;  // the launcher stretches the notch sideways
     if (HomeIdle()) return kCompactW;
     return lyricsOpen_ ? kPlayerWLyr + kLyricsPanelW : kExpW;
 }
-float NotchWindow::ExpandedH() const { return HomeIdle() ? kCompactH : kExpH; }
+float NotchWindow::ExpandedH() const {
+    if (launchOpen_) return LnHeight(LauncherEmptyView(), launchRecentN_, (int)launchRows_.size());  // grows and shrinks with the results
+    if (notifOpen_) return kNotifH;  // the list is taller than the slides
+    return HomeIdle() ? kCompactH : kExpH;
+}
 
 int NotchWindow::HomeSlide() const {
     for (size_t i = 0; i < slideIds_.size(); ++i)
@@ -1002,6 +1177,10 @@ void NotchWindow::OnMouseMove(int x, int y, WPARAM keys) {
         tracking_ = true;
     }
     KillTimer(hwnd_, IDT_HOVER_OUT);  // cursor is back on the pill: cancel the collapse debounce
+    if (microNow_ && !expanded_ && !microDwell_ && !microGrown_) {  // resting on the sliver: after a moment it opens (hover) or swells (click mode)
+        microDwell_ = true;
+        SetTimer(hwnd_, IDT_MICRO, cfg_.expandOnHover ? (UINT)cfg_.hoverDelayMs + 250u : 450u, nullptr);
+    }
     const float s = dpi_ / 96.f;
     if (volDrag_) {
         if (!(keys & MK_LBUTTON)) {
@@ -1025,6 +1204,36 @@ void NotchWindow::OnMouseMove(int x, int y, WPARAM keys) {
             return;
         }
         UpdateMarquee(x, y);
+        return;
+    }
+    if (ctrlDrag_) {
+        if (!(keys & MK_LBUTTON)) { ctrlDrag_ = false; if (GetCapture() == hwnd_) ReleaseCapture(); }
+        else SetSysVolAt(x);
+        return;
+    }
+    if (ctrlBrDrag_) {
+        if (!(keys & MK_LBUTTON)) { ctrlBrDrag_ = false; if (GetCapture() == hwnd_) ReleaseCapture(); }
+        else SetBrightAt(x);
+        return;
+    }
+    if (OnControlsSlide() && !notifOpen_) {
+        const int c = CtrlHitAt(x, y);
+        if (c != ctrlHover_) { ctrlHover_ = c; Invalidate(); }
+    } else if (ctrlHover_ != -1) { ctrlHover_ = -1; Invalidate(); }
+    if (notifOpen_) UpdateNotifHover(x, y);
+    if (pressLn_ >= 0) {  // a launcher file row is held: far enough = drag the file out
+        if (!(keys & MK_LBUTTON)) { pressLn_ = -1; if (GetCapture() == hwnd_) ReleaseCapture(); return; }
+        const int thr = std::max(4, GetSystemMetrics(SM_CXDRAG));
+        const int dx = x - pressPt_.x, dy = y - pressPt_.y;
+        if (dx * dx + dy * dy > thr * thr) {
+            const int i = pressLn_;
+            pressLn_ = -1;
+            if (GetCapture() == hwnd_) ReleaseCapture();
+            if (i < (int)launchItems_.size()) {
+                const std::wstring real = ResolveShortcut(launchItems_[(size_t)i].target);
+                if (GetFileAttributesW(real.c_str()) != INVALID_FILE_ATTRIBUTES) FileShelf::DragOut({real});
+            }
+        }
         return;
     }
     if (pressTile_ >= 0) {  // a staged tile is held: becomes a drag-out once the cursor moves far enough
@@ -1194,6 +1403,23 @@ void NotchWindow::AfterRemove() {
 }
 
 void NotchWindow::OnLButtonDown(int x, int y) {
+    if (microNow_ && !expanded_) {  // the sliver: a click opens the notch only once it has swelled; before that it is just a sliver
+        if (microGrown_) { microGrown_ = false; Expand(); }
+        return;
+    }
+    if (editMode_ == 4) {  // the launcher: a click on a row runs it
+        const int hit = LauncherHit(x, y);
+        if (hit >= 0 && launchItems_[(size_t)hit].kind == LKind::File && !(GetKeyState(VK_CONTROL) & 0x8000)) {
+            LauncherSelect(hit);  // runs on release; pulling instead drags the file onto the shelf / into another app
+            pressLn_ = hit;
+            pressPt_ = {x, y};
+            SetCapture(hwnd_);
+            return;
+        }
+        if (hit >= 0) { LauncherSelect(hit); LauncherRun(hit, (GetKeyState(VK_CONTROL) & 0x8000) != 0); }
+        return;
+    }
+    if (LauncherDoorHit(x, y)) { OpenLauncher(); return; }
     if (MicDotHit(x, y)) { MicToggleMute(); PollMic(); return; }  // the mic dot is a mute switch
     if (editMode_ == 3) { EndEdit(true); return; }  // any click while typing a time sets it
     if (tmAlert_ && !expanded_) { TmDismiss(); return; }  // tap the pill to silence the finished timer
@@ -1215,13 +1441,8 @@ void NotchWindow::OnLButtonDown(int x, int y) {
                 if (tmRunning_) tmEndTick_ += 60000; else tmRemainMs_ += 60000;
                 TmTick();
                 break;
-            case 10: case 11:
-                if (tmMode_ != tc - 10) {
-                    if (tmRunning_) TmToggle();  // pause what was running
-                    tmMode_ = tc - 10;
-                    TmTick();
-                }
-                break;
+            case 5: FocusAdvance(tmRunning_); TmTick(); break;
+            case 10: case 11: case 12: SetTmMode(tc - 10); break;
             default:
                 if (tc >= 20 && tc < 24) { tmTotalMs_ = tmRemainMs_ = (int64_t)kTmPresets[tc - 20] * 60000; TmTick(); }
         }
@@ -1250,7 +1471,16 @@ void NotchWindow::OnLButtonDown(int x, int y) {
     }
     if (!notifOpen_ && MediaActive()) {
         float frac = 0.f;
-        switch (MediaHit(x, y, &frac)) {
+        const int mh = MediaHit(x, y, &frac);
+        if (mh >= 400 && mh <= 422) {  // a player pill
+            const size_t i = (size_t)(mh >= 420 ? mh - 420 : mh - 400);
+            if (i < msrc_.size()) {
+                if (mh >= 420) media_.PlayPauseSource(msrc_[i].id);
+                else if (!msrc_[i].selected) media_.Select(msrc_[i].id);
+            }
+            return;
+        }
+        switch (mh) {
             case 100: ToggleLyrics(); return;
             case 101: if (mi_.canShuffle) media_.SetShuffle(!mi_.shuffle); return;
             case 102: media_.Prev(); return;
@@ -1277,6 +1507,7 @@ void NotchWindow::OnLButtonDown(int x, int y) {
                 }
                 return;
             default: {
+                if (BellHit(x, y) || ClearHit(x, y)) break;  // the bell sits over the lyrics: it must not seek the song
                 const int code = MediaHit(x, y, &frac);
                 if (code >= 1000) {  // a lyric line: jump the song there
                     const int j = code - 1000;
@@ -1295,11 +1526,34 @@ void NotchWindow::OnLButtonDown(int x, int y) {
         }
     }
     if (BellHit(x, y)) { notifOpen_ ? CloseNotifList() : OpenNotifList(); StartAnim(); return; }
+    if (SilentHit(x, y)) {
+        if (userDnd_) { ClearDnd(); ShowToast(L"Do Not Disturb off", IconKind::Bell, false, 1.6f); }
+        else SetDnd(0);
+        StartAnim();
+        Invalidate();
+        return;
+    }
     if (ClearHit(x, y)) { ClearNotifs(); StartAnim(); return; }
     if (notifOpen_) {  // a row opens its app; other clicks do nothing
-        const int row = NotifRowAt(x, y);
-        if (row >= 0) ActivateNotif((size_t)row);
+        int part = 0;
+        const int row = NotifRowAt(x, y, &part);
+        if (row < 0) return;
+        const NRow r = nrows_[(size_t)row];
+        if (part == 1) {  // dismiss: a stack's goes for the whole stack
+            if (r.kind == 1) DismissApp(notifs_[r.ni].app); else DismissNotif(r.ni);
+        } else if (part == 2) ShowNotifMenu((int)r.ni);
+        else if (part == 3) ToggleStack((size_t)row);               // the count chip: show / hide the rest of the stack
+        else if (r.kind == 1 && !r.open) ToggleStack((size_t)row);  // a folded stack: tap to see every message
+        else ActivateNotif(r.ni);                                   // a message (also the top one of an open stack): open its app
         return;
+    }
+    if (OnControlsSlide()) {
+        const int c = CtrlHitAt(x, y);
+        if (c == 100) { ctrlDrag_ = true; SetCapture(hwnd_); SetSysVolAt(x); return; }
+        if (c == 103) { ctrlBrDrag_ = true; SetCapture(hwnd_); SetBrightAt(x); return; }
+        if (c == 101) { SysMuteToggle(); RefreshCtrl(true); return; }
+        if (c == 102) { CtrlTileAction(11); return; }
+        if (c >= 0) { CtrlTileAction(c); return; }
     }
     UpdateHover(x, y);
     const DockHit h = HitDock(x, y);
@@ -1367,6 +1621,23 @@ void NotchWindow::OnLButtonDblClk(int x, int y) {
 }
 
 void NotchWindow::OnLButtonUp(int, int) {
+    if (pressLn_ >= 0) {  // a launcher file row was clicked, not pulled: open it
+        const int i = pressLn_;
+        pressLn_ = -1;
+        if (GetCapture() == hwnd_) ReleaseCapture();
+        if (launchOpen_) LauncherRun(i, false);
+        return;
+    }
+    if (ctrlBrDrag_) {
+        ctrlBrDrag_ = false;
+        if (GetCapture() == hwnd_) ReleaseCapture();
+        return;
+    }
+    if (ctrlDrag_) {
+        ctrlDrag_ = false;
+        if (GetCapture() == hwnd_) ReleaseCapture();
+        return;
+    }
     if (volDrag_) {
         volDrag_ = false;
         if (GetCapture() == hwnd_) ReleaseCapture();
@@ -1468,12 +1739,16 @@ void NotchWindow::ApplyHotkey() {
     if (!hwnd_) return;
     if (hotkeyOn_) UnregisterHotKey(hwnd_, kHotkeyClipboard);
     if (hideHotkeyOn_) UnregisterHotKey(hwnd_, kHotkeyHide);
+    if (micHotkeyOn_) UnregisterHotKey(hwnd_, kHotkeyMic);
     if (lyricsHotkeyOn_) UnregisterHotKey(hwnd_, kHotkeyLyrics);
-    hotkeyOn_ = hideHotkeyOn_ = lyricsHotkeyOn_ = false;
+    if (launcherHotkeyOn_) UnregisterHotKey(hwnd_, kHotkeyLauncher);
+    hotkeyOn_ = hideHotkeyOn_ = lyricsHotkeyOn_ = launcherHotkeyOn_ = micHotkeyOn_ = false;
     UINT mods = 0, vk = 0;
     if (ParseHotkey(cfg_.clipboardHotkey, mods, vk)) hotkeyOn_ = RegisterHotKey(hwnd_, kHotkeyClipboard, mods, vk) != 0;  // taken by another app: skipped quietly
     if (ParseHotkey(cfg_.hideHotkey, mods, vk)) hideHotkeyOn_ = RegisterHotKey(hwnd_, kHotkeyHide, mods, vk) != 0;
     if (ParseHotkey(cfg_.lyricsHotkey, mods, vk)) lyricsHotkeyOn_ = RegisterHotKey(hwnd_, kHotkeyLyrics, mods, vk) != 0;
+    if (ParseHotkey(cfg_.micMuteHotkey, mods, vk)) micHotkeyOn_ = RegisterHotKey(hwnd_, kHotkeyMic, mods, vk) != 0;
+    if (ParseHotkey(cfg_.launcherHotkey, mods, vk)) launcherHotkeyOn_ = RegisterHotKey(hwnd_, kHotkeyLauncher, mods, vk) != 0;
 }
 
 void NotchWindow::OnClipHotkey() {
@@ -1579,6 +1854,1188 @@ void NotchWindow::StartDragOut(int idx) {
     Invalidate();
 }
 
+// ---- launcher ------------------------------------------------------------------------------------------
+float NotchWindow::LauncherScrollWant() const {
+    return editText_.empty() ? 0.f : (float)std::clamp(launchTop_, 0, std::max(0, (int)launchRows_.size() - kLnRowsVis));
+}
+
+// Moves the selection and keeps it inside the 7 visible rows: past the last one the list scrolls up (the top row leaves).
+void NotchWindow::LauncherSelect(int i) {
+    const int n = (int)launchRows_.size();
+    i = std::clamp(i, 0, std::max(n - 1, 0));
+    launchSel_ = (float)i;
+    if (i < launchTop_) launchTop_ = i;
+    if (i > launchTop_ + kLnRowsVis - 1) launchTop_ = i - (kLnRowsVis - 1);
+    for (int k = launchTop_; k < std::min((int)launchRows_.size(), launchTop_ + kLnRowsVis + 2); ++k)  // icons for rows about to scroll in
+        if (!launchRows_[(size_t)k].icon.iconKey) {
+            const LItem& li = launchItems_[(size_t)k];
+            if (li.kind == LKind::App) FillIcon(li.target, launchRows_[(size_t)k].icon);
+            else if (li.kind == LKind::File) FillIcon(L"T|" + li.target, launchRows_[(size_t)k].icon);
+        }
+    launchConfirm_ = -1;
+    launchAct_ = 0;
+    LauncherActHint();
+    StartAnim();
+    Invalidate();
+}
+
+void NotchWindow::FillIcon(const std::wstring& target, NotifLine& out) {
+    out.target = target;
+    if (target.empty()) return;
+    auto f = appIcons_.find(target);
+    if (f != appIcons_.end()) {
+        out.iconKey = f->second.key;
+        out.icon = f->second.px;
+        return;
+    }
+    AskIcon(target);  // not cached: the row shows a placeholder until WM_ICONREADY
+}
+
+void NotchWindow::AskIcon(const std::wstring& target) {
+    if (!iconAsked_.insert(target).second) return;
+    {
+        std::lock_guard<std::mutex> g(iconMtx_);
+        iconQ_.push_back(target);
+    }
+    if (!iconTh_.joinable()) iconTh_ = std::thread([this] { IconWorker(); });
+    iconCv_.notify_one();
+}
+
+void NotchWindow::IconWorker() {
+    const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    for (;;) {
+        std::wstring t;
+        {
+            std::unique_lock<std::mutex> g(iconMtx_);
+            iconCv_.wait(g, [this] { return iconStop_ || !iconQ_.empty(); });
+            if (iconStop_) break;
+            t = std::move(iconQ_.front());
+            iconQ_.pop_front();
+        }
+        auto* d = new IconDone{t, {}, false};
+        d->ok = t.compare(0, 2, L"T|") == 0 ? LoadThumb(t.substr(2), 32, d->px) : LoadAppIcon(t, 32, d->px);
+        if (!PostMessageW(hwnd_, WM_ICONREADY, 0, reinterpret_cast<LPARAM>(d))) delete d;
+    }
+    if (SUCCEEDED(co)) CoUninitialize();
+}
+
+void NotchWindow::OpenLauncher() {
+    if (launchOpen_) return;
+    // a real fullscreen game / video blocks it; a notch you hid yourself does not
+    if (guard_.mode == ContextMode::Dormant || guard_.mode == ContextMode::FullscreenVideo) return;
+    if (editMode_) EndEdit(false);
+    launchRestoreHidden_ = userHidden_ || hiding_;  // when it closes, the notch tucks away again
+    if (userHidden_ || hiding_) SetUserHidden(false);
+    if (dormant_) return;
+    CloseNotifList();
+    launchFromCollapsed_ = !expanded_;
+    if (!expanded_) Expand();
+    if (!launcher_.Indexing() && (!launcher_.Ready() || GetTickCount64() - launcher_.IndexedAt() > 600000)) launcher_.StartIndex(hwnd_, WM_LAUNCHIDX);
+    Launcher::SetWebPrefixes(cfg_.webPrefixes);
+    fileSearch_.SetFolders(cfg_.EffectiveSearchFolders());
+    fileSearch_.Start(hwnd_, WM_FILEHITS);
+    fileSearch_.Touch();
+    fileHits_.clear();
+    fileHitsFor_.clear();
+    launchOpen_ = true;
+    launchT0_ = launchPopT_ = NowSec();
+    launchEmptyPrev_ = true;
+    launchTop_ = 0;
+    BeginEdit(4, L"", 0);
+    editSelAll_ = false;
+    launchSel_ = launchSelPos_ = 0.f;
+    launchScrollPos_ = 0.f;
+    launchConfirm_ = -1;
+    launchBrowse_.clear();
+    LauncherQuery();
+    Retarget();
+    StartAnim();
+}
+
+// Closes the launcher. `collapse`: the notch folds away too (after launching something). EndEdit decides the rest:
+// back to hidden if it was hidden, back to the idle notch if it was opened from there or you clicked away.
+void NotchWindow::CloseLauncher(bool collapse) {
+    if (!launchOpen_ && editMode_ != 4) return;
+    launchCollapseOnClose_ = collapse;
+    launchOpen_ = false;
+    if (editMode_ == 4) EndEdit(false);
+    else { launchCollapseOnClose_ = false; if (collapse) Collapse(); Retarget(); StartAnim(); }
+}
+
+// ---- the launcher learns: what you typed -> what you then launched (and at what time of day) ----------------------
+namespace {
+struct LearnRec { int total = 0, b[4] = {0, 0, 0, 0}; std::wstring q, target; };
+
+bool ParseLearn(const std::wstring& s, LearnRec& r) {
+    size_t pos = 0;
+    int* f[5] = {&r.total, &r.b[0], &r.b[1], &r.b[2], &r.b[3]};
+    for (int i = 0; i < 5; ++i) {
+        const size_t bar = s.find(L'|', pos);
+        if (bar == std::wstring::npos) return false;
+        *f[i] = _wtoi(s.substr(pos, bar - pos).c_str());
+        pos = bar + 1;
+    }
+    const size_t bar = s.find(L'|', pos);
+    if (bar == std::wstring::npos) return false;
+    r.q = s.substr(pos, bar - pos);
+    r.target = s.substr(bar + 1);
+    return !r.q.empty() && !r.target.empty();
+}
+
+std::wstring FormatLearn(const LearnRec& r) {
+    return std::to_wstring(r.total) + L"|" + std::to_wstring(r.b[0]) + L"|" + std::to_wstring(r.b[1]) + L"|" + std::to_wstring(r.b[2]) + L"|" +
+           std::to_wstring(r.b[3]) + L"|" + r.q + L"|" + r.target;
+}
+
+int DayBucket() {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    return st.wHour / 6;
+}
+
+std::wstring LearnQuery(const std::wstring& typed) {
+    std::wstring q;
+    for (wchar_t c : typed) if (!iswspace(c) || (!q.empty() && q.back() != L' ')) q.push_back(c == L'|' ? L' ' : (wchar_t)towlower(c));
+    while (!q.empty() && q.back() == L' ') q.pop_back();
+    return q;
+}
+}  // namespace
+
+// Called when you launch an app from the launcher: remember "typed X -> got Y" (and the hour of day).
+void NotchWindow::LauncherLearn(const std::wstring& typed, const std::wstring& target) {
+    const std::wstring q = LearnQuery(typed);
+    if (q.empty() || target.empty()) return;
+    auto& L = cfg_.launcherLearn;
+    const int bk = DayBucket();
+    for (auto& s : L) {
+        LearnRec r;
+        if (ParseLearn(s, r) && r.q == q && r.target == target) { ++r.total; ++r.b[bk]; s = FormatLearn(r); return; }
+    }
+    LearnRec r;
+    r.total = 1;
+    r.b[bk] = 1;
+    r.q = q;
+    r.target = target;
+    L.push_back(FormatLearn(r));
+    if (L.size() > 300) {  // forget the weakest
+        size_t worst = 0;
+        int wv = 1 << 30;
+        for (size_t i = 0; i < L.size(); ++i) { LearnRec x; if (!ParseLearn(L[i], x)) { worst = i; break; } if (x.total < wv) { wv = x.total; worst = i; } }
+        L.erase(L.begin() + (long)worst);
+    }
+}
+
+// How much higher an app ranks because of what you did before with this text (and at this time of day).
+int NotchWindow::LauncherLearnBoost(const std::wstring& typed, const std::wstring& target) const {
+    const std::wstring q = LearnQuery(typed);
+    if (q.empty()) return 0;
+    const int bk = DayBucket();
+    int boost = 0;
+    for (const auto& s : cfg_.launcherLearn) {
+        LearnRec r;
+        if (!ParseLearn(s, r) || r.target != target) continue;
+        if (r.q == q) boost += std::min(600, r.total * 120) + std::min(240, r.b[bk] * 60);
+        else if (r.q.compare(0, q.size(), q) == 0) boost += std::min(300, r.total * 60) + std::min(120, r.b[bk] * 30);  // typed "c", used to type "ch"
+    }
+    return std::min(boost, 900);
+}
+
+// "c: words" -> true, `words` = what to find inside files
+static bool ContentQuery(const std::wstring& t, std::wstring* words) {
+    size_t a = 0;
+    while (a < t.size() && iswspace(t[a])) ++a;
+    if (t.size() < a + 2 || (t[a] != L'c' && t[a] != L'C') || t[a + 1] != L':') return false;
+    if (words) {
+        *words = t.substr(a + 2);
+        while (!words->empty() && iswspace(words->front())) words->erase(words->begin());
+        while (!words->empty() && iswspace(words->back())) words->pop_back();
+    }
+    return true;
+}
+
+static bool ClipModeQuery(const std::wstring& t) {
+    size_t a = 0;
+    while (a < t.size() && iswspace(t[a])) ++a;
+    return a < t.size() && t[a] == L'>';
+}
+
+// ---- launcher query helpers: pasted links / paths, typed filters, a folder's newest files
+static std::wstring LowerW(std::wstring s) {
+    for (auto& c : s) c = (wchar_t)towlower(c);
+    return s;
+}
+
+static std::wstring TrimQuotes(const std::wstring& in) {
+    size_t a = 0, b = in.size();
+    while (a < b && iswspace(in[a])) ++a;
+    while (b > a && iswspace(in[b - 1])) --b;
+    if (b - a >= 2 && in[a] == L'"' && in[b - 1] == L'"') { ++a; --b; }  // "Copy as path" adds quotes
+    return in.substr(a, b - a);
+}
+
+// C:\..., \\server\..., file:///C:/...  (only when it really exists, so a stray "a:b" is still a search)
+static bool LooksLikePath(const std::wstring& t, std::wstring& path) {
+    std::wstring p = t;
+    if (p.size() > 8 && _wcsnicmp(p.c_str(), L"file:///", 8) == 0) {
+        std::wstring d;
+        for (size_t i = 8; i < p.size(); ++i) {
+            if (p[i] == L'%' && i + 2 < p.size() + 0 && iswxdigit(p[i + 1]) && iswxdigit(p[i + 2])) {
+                d.push_back((wchar_t)wcstol(p.substr(i + 1, 2).c_str(), nullptr, 16));
+                i += 2;
+            } else d.push_back(p[i] == L'/' ? L'\\' : p[i]);
+        }
+        p = d;
+    }
+    const bool drive = p.size() >= 3 && iswalpha(p[0]) && p[1] == L':' && (p[2] == L'\\' || p[2] == L'/');
+    const bool unc = p.size() > 3 && p[0] == L'\\' && p[1] == L'\\';
+    if (!drive && !unc) return false;
+    for (auto& c : p) if (c == L'/') c = L'\\';
+    while (p.size() > 3 && p.back() == L'\\') p.pop_back();
+    if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+    path = p;
+    return true;
+}
+
+// https://..., www..., or a real domain (github.com/x). Not "notes.txt" or "v1.2": the last label must be a known TLD.
+static bool LooksLikeUrl(const std::wstring& t, std::wstring& url) {
+    if (t.empty() || t.size() > 2000) return false;
+    for (wchar_t c : t) if (iswspace(c) || c < 32) return false;
+    const std::wstring l = LowerW(t);
+    if (l.compare(0, 8, L"https://") == 0 || l.compare(0, 7, L"http://") == 0) { url = t; return l.size() > 8; }
+    size_t he = l.find_first_of(L"/?#");
+    std::wstring host = l.substr(0, he == std::wstring::npos ? l.size() : he);
+    const size_t colon = host.find(L':');
+    if (colon != std::wstring::npos) host.resize(colon);
+    if (host.empty() || host.front() == L'.' || host.back() == L'.') return false;
+    const size_t lastDot = host.find_last_of(L'.');
+    if (lastDot == std::wstring::npos) return false;
+    for (wchar_t c : host) if (!(iswalnum(c) || c == L'-' || c == L'.')) return false;
+    const bool www = host.compare(0, 4, L"www.") == 0;
+    static const wchar_t* kTld[] = {L"com", L"org", L"net", L"io", L"dev", L"app", L"co", L"in", L"edu", L"gov", L"ai", L"me", L"tv", L"xyz",
+                                    L"uk", L"de", L"fr", L"jp", L"ca", L"au", L"us", L"info", L"biz", L"gg", L"ly", L"to", L"so", L"sh", L"cloud",
+                                    L"tech", L"online", L"site", L"store", L"news", L"ru", L"br", L"es", L"it", L"nl", L"se", L"ch"};
+    const std::wstring tld = host.substr(lastDot + 1);
+    bool ok = www && !tld.empty();
+    for (const wchar_t* k : kTld) if (tld == k) ok = true;
+    if (!ok) return false;
+    url = L"https://" + t;
+    return true;
+}
+
+struct QFilter {
+    bool active = false, folderOnly = false;
+    std::wstring q, ext, in;  // q = what is left to search; ext "pdf"; in = part of a folder path
+    bool Allows(const FileHit& h) const {
+        if (folderOnly && !h.isDir) return false;
+        if (!ext.empty()) {
+            if (h.isDir) return false;
+            const size_t dot = h.name.find_last_of(L'.');
+            if (dot == std::wstring::npos || LowerW(h.name.substr(dot + 1)) != ext) return false;
+        }
+        if (!in.empty() && LowerW(h.path).find(L"\\" + in) == std::wstring::npos) return false;
+        return true;
+    }
+};
+
+// "pdf study", "folder study", "in:downloads study": the first word narrows what kind of thing to look for.
+static QFilter ParseFilters(const std::wstring& text) {
+    QFilter f;
+    std::vector<std::wstring> w;
+    std::wstring cur;
+    for (wchar_t c : text) {
+        if (iswspace(c)) { if (!cur.empty()) { w.push_back(cur); cur.clear(); } }
+        else cur.push_back(c);
+    }
+    if (!cur.empty()) w.push_back(cur);
+    static const wchar_t* kExt[] = {L"pdf", L"doc", L"docx", L"xls", L"xlsx", L"ppt", L"pptx", L"txt", L"md", L"csv", L"png", L"jpg", L"jpeg",
+                                    L"gif", L"mp4", L"mkv", L"mp3", L"zip", L"rar", L"7z", L"exe", L"msi", L"iso", L"psd", L"svg", L"json"};
+    std::vector<std::wstring> rest;
+    bool lead = true;
+    for (const std::wstring& x : w) {
+        const std::wstring l = LowerW(x);
+        if (l.compare(0, 3, L"in:") == 0 && l.size() > 3) { f.in = l.substr(3); continue; }
+        if (lead && f.ext.empty() && !f.folderOnly) {
+            if (l == L"folder" || l == L"folders" || l == L"dir") { f.folderOnly = true; continue; }
+            const std::wstring e = l[0] == L'.' ? l.substr(1) : l;
+            bool isExt = false;
+            for (const wchar_t* k : kExt) if (e == k) isExt = true;
+            if (isExt) { f.ext = e; continue; }
+        }
+        lead = false;
+        rest.push_back(x);
+    }
+    if (rest.empty() || (f.ext.empty() && !f.folderOnly && f.in.empty())) return QFilter{};
+    f.active = true;
+    for (size_t i = 0; i < rest.size(); ++i) { if (i) f.q += L' '; f.q += rest[i]; }
+    return f;
+}
+
+struct FolderFile { std::wstring name, path; };
+
+// The newest few files directly inside a folder (cached for the folder you are still typing about).
+static std::vector<FolderFile> RecentFilesIn(const std::wstring& dir, size_t n) {
+    static std::wstring cachedDir;
+    static ULONGLONG cachedAt = 0;
+    static std::vector<FolderFile> cached;
+    if (_wcsicmp(cachedDir.c_str(), dir.c_str()) == 0 && GetTickCount64() - cachedAt < 15000) return cached;
+    struct E { std::wstring name; ULONGLONG t; };
+    std::vector<E> all;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileExW((dir + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (h != INVALID_HANDLE_VALUE) {
+        int seen = 0;
+        do {
+            if (fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) continue;
+            ULARGE_INTEGER u;
+            u.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+            u.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+            all.push_back({fd.cFileName, u.QuadPart});
+        } while (FindNextFileW(h, &fd) && ++seen < 3000);
+        FindClose(h);
+    }
+    std::sort(all.begin(), all.end(), [](const E& a, const E& b) { return a.t > b.t; });
+    cached.clear();
+    for (size_t i = 0; i < all.size() && i < n; ++i) cached.push_back({all[i].name, dir + L"\\" + all[i].name});
+    cachedDir = dir;
+    cachedAt = GetTickCount64();
+    return cached;
+}
+
+void NotchWindow::LauncherQuery(bool resetSel) {
+    launchClipMode_ = false;
+    // a late answer (file results) must not move the row you are on: remember it and find it again afterwards
+    std::wstring keepKey;
+    int keepOff = 0;
+    if (!resetSel) {
+        const int c = (int)std::lround(launchSel_);
+        if (c >= 0 && c < (int)launchItems_.size()) {
+            keepKey = launchItems_[(size_t)c].target + L"\x1f" + launchItems_[(size_t)c].title + L"\x1f" + std::to_wstring((int)launchItems_[(size_t)c].kind);
+            keepOff = c - launchTop_;
+        }
+    }
+    bool empty = true;
+    for (wchar_t c : editText_) if (!iswspace(c)) { empty = false; break; }
+    launchItems_.clear();
+    launchRecentN_ = 0;
+    if (!launchBrowse_.empty()) {  // Tab > Browse folder: the folder's own list, typing filters it
+        fileSearch_.Cancel();
+        std::wstring f = editText_;
+        for (auto& c : f) c = (wchar_t)towlower(c);
+        while (!f.empty() && iswspace(f.back())) f.pop_back();
+        {  // first row: where you are, Enter goes up
+            LItem up;
+            up.kind = LKind::Command;
+            up.cmd = kCmdBrowseUp;
+            const size_t sl = launchBrowse_.find_last_of(L'\\');
+            up.title = L"\u2191  " + (sl == std::wstring::npos ? launchBrowse_ : launchBrowse_.substr(sl + 1));
+            up.sub = launchBrowse_;
+            up.tag = L"Up";
+            launchItems_.push_back(std::move(up));
+        }
+        struct BE { std::wstring name; bool dir; ULONGLONG t; ULONGLONG size; };
+        std::vector<BE> all;
+        WIN32_FIND_DATAW fd;
+        HANDLE fh = FindFirstFileExW((launchBrowse_ + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+        if (fh != INVALID_HANDLE_VALUE) {
+            int seen = 0;
+            do {
+                const wchar_t* n = fd.cFileName;
+                if (n[0] == L'.' && (!n[1] || (n[1] == L'.' && !n[2]))) continue;
+                if (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) continue;
+                if (!f.empty() && LowerW(n).find(f) == std::wstring::npos) continue;
+                ULARGE_INTEGER u, sz;
+                u.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+                u.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+                sz.LowPart = fd.nFileSizeLow;
+                sz.HighPart = fd.nFileSizeHigh;
+                all.push_back({n, (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0, u.QuadPart, sz.QuadPart});
+            } while (FindNextFileW(fh, &fd) && ++seen < 5000);
+            FindClose(fh);
+        }
+        std::sort(all.begin(), all.end(), [](const BE& a, const BE& b) {
+            if (a.dir != b.dir) return a.dir;                              // folders first
+            if (a.dir) return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;  // then A-Z
+            return a.t > b.t;                                              // files: newest first
+        });
+        for (const BE& e : all) {
+            if (launchItems_.size() >= 80) break;
+            LItem it;
+            it.kind = LKind::File;
+            it.isDir = e.dir;
+            it.title = e.name;
+            it.target = launchBrowse_ + L"\\" + e.name;
+            if (e.dir) it.sub = L"Enter opens   \u2192 goes in";
+            else {
+                FILETIME ft;
+                ft.dwLowDateTime = (DWORD)(e.t & 0xFFFFFFFF);
+                ft.dwHighDateTime = (DWORD)(e.t >> 32);
+                FILETIME lt;
+                SYSTEMTIME st{};
+                FileTimeToLocalFileTime(&ft, &lt);
+                FileTimeToSystemTime(&lt, &st);
+                wchar_t b[64];
+                const double mb = (double)e.size / 1048576.0;
+                if (mb >= 1.0) swprintf_s(b, L"%04d-%02d-%02d   %.1f MB", st.wYear, st.wMonth, st.wDay, mb);
+                else swprintf_s(b, L"%04d-%02d-%02d   %llu KB", st.wYear, st.wMonth, st.wDay, (e.size + 1023) / 1024);
+                it.sub = b;
+            }
+            it.tag = e.dir ? L"Folder" : L"File";
+            launchItems_.push_back(std::move(it));
+        }
+        if (launchItems_.size() == 1) {
+            LItem it;
+            it.kind = LKind::Calc;  // an inert row
+            it.title = f.empty() ? L"This folder is empty" : L"Nothing here matches";
+            it.sub = launchBrowse_;
+            it.target = launchBrowse_;
+            launchItems_.push_back(std::move(it));
+        }
+    } else if (empty) {
+        for (const auto& t : cfg_.launcherPins) {  // pinned apps come first
+            if (launchRecentN_ >= 6) break;
+            LItem it;
+            if (launcher_.AppFor(t, it)) { launchItems_.push_back(std::move(it)); ++launchRecentN_; }
+        }
+        for (const auto& t : cfg_.launcherRecent) {
+            if (launchRecentN_ >= 6) break;
+            if (std::find(cfg_.launcherPins.begin(), cfg_.launcherPins.end(), t) != cfg_.launcherPins.end()) continue;
+            LItem it;
+            if (launcher_.AppFor(t, it)) { launchItems_.push_back(std::move(it)); ++launchRecentN_; }
+        }
+        fileSearch_.Cancel();
+    } else if (ContentQuery(editText_, nullptr)) {  // "c: words": the text INSIDE your files (Windows Search), asked for on purpose
+        std::wstring cq;
+        ContentQuery(editText_, &cq);
+        if (cq.size() >= 2) {
+            fileSearch_.Query(cq, true);
+            if (fileHitsFor_ == L"\x01" + cq) {
+                for (const FileHit& h : fileHits_) {
+                    LItem it;
+                    it.kind = LKind::File;
+                    it.title = h.name;
+                    std::wstring dir = h.path.substr(0, h.path.find_last_of(L'\\'));
+                    if (dir.size() > 58) dir = L"..." + dir.substr(dir.size() - 55);
+                    it.sub = dir;
+                    it.target = h.path;
+                    it.tag = L"Match inside";
+                    launchItems_.push_back(std::move(it));
+                }
+            }
+            if (launchItems_.empty()) {
+                LItem it;
+                it.kind = LKind::Calc;
+                it.title = fileHitsFor_ == L"\x01" + cq ? L"Nothing found inside your files" : L"Searching inside files\u2026";
+                it.sub = L"Only files Windows has indexed are searched";
+                launchItems_.push_back(std::move(it));
+            }
+        } else {
+            LItem it;
+            it.kind = LKind::Calc;
+            it.title = L"Type the words to find inside your files";
+            it.sub = L"c: invoice total   (Windows Search, indexed folders only)";
+            launchItems_.push_back(std::move(it));
+            fileSearch_.Cancel();
+        }
+    } else if (ClipModeQuery(editText_)) {  // ">" : your copy history (type after it to filter), Enter pastes into the app you came from
+        launchClipMode_ = true;
+        fileSearch_.Cancel();
+        std::wstring f = editText_.substr(editText_.find(L'>') + 1);
+        while (!f.empty() && iswspace(f.front())) f.erase(f.begin());
+        for (auto& c : f) c = (wchar_t)towlower(c);
+        for (const ClipEntry& c : shelf_.Clips()) {
+            if (launchItems_.size() >= 40) break;
+            LItem it;
+            it.kind = LKind::Clip;
+            it.clipId = c.id;
+            if (c.image) {
+                if (!f.empty() && std::wstring(L"image").find(f) == std::wstring::npos) continue;
+                it.title = L"Image  " + std::to_wstring(c.w) + L" \u00D7 " + std::to_wstring(c.h);
+            } else {
+                if (c.text.empty()) continue;
+                if (!f.empty()) {
+                    std::wstring l = c.text;
+                    for (auto& ch : l) ch = (wchar_t)towlower(ch);
+                    if (l.find(f) == std::wstring::npos) continue;
+                }
+                std::wstring one = c.text.substr(0, 110);
+                for (auto& ch : one) if (ch == L'\r' || ch == L'\n' || ch == L'\t') ch = L' ';
+                it.title = one;
+            }
+            it.sub = L"Enter to paste   Tab for more";
+            launchItems_.push_back(std::move(it));
+        }
+    } else {
+        LARGE_INTEGER t0, t1, fq;
+        QueryPerformanceCounter(&t0);
+        QueryPerformanceFrequency(&fq);
+        LItem directItem;
+        bool haveDirect = false, directOnly = false;
+        {
+            std::wstring url, path;
+            const std::wstring t = TrimQuotes(editText_);
+            if (LooksLikePath(t, path)) {
+                haveDirect = directOnly = true;
+                const DWORD at = GetFileAttributesW(path.c_str());
+                directItem.kind = LKind::File;
+                directItem.isDir = (at & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                directItem.title = path.substr(path.find_last_of(L'\\') == std::wstring::npos ? 0 : path.find_last_of(L'\\') + 1);
+                if (directItem.title.empty()) directItem.title = path;
+                directItem.sub = L"Open " + std::wstring(directItem.isDir ? L"folder" : L"file");
+                directItem.target = path;
+            } else if (LooksLikeUrl(t, url)) {
+                haveDirect = true;
+                directOnly = _wcsnicmp(t.c_str(), L"http", 4) == 0 || _wcsnicmp(t.c_str(), L"www.", 4) == 0;
+                directItem.kind = LKind::Web;
+                directItem.title = L"Open link";
+                directItem.sub = url.size() > 70 ? url.substr(0, 67) + L"..." : url;
+                directItem.target = url;
+            }
+        }
+        const QFilter F = ParseFilters(editText_);
+        const std::wstring qeff = F.active ? F.q : editText_;
+        std::wstring ql = qeff;
+        for (auto& c : ql) c = (wchar_t)towlower(c);
+        bool handoffs = false;
+        if (!directOnly && !F.active) {
+            launcher_.Search(editText_, cfg_.launcherRecent, launchItems_);
+            handoffs = true;
+            if (!cfg_.launcherLearn.empty()) {  // what you did before with this text moves apps up
+                for (LItem& it : launchItems_)
+                    if (it.kind == LKind::App) it.score += LauncherLearnBoost(editText_, it.target);
+            }
+        }
+        std::vector<LItem> extra;
+        if (!directOnly && qeff.size() >= 2) {
+            // files and folders from the name index + Windows Search (the answer arrives a moment later; the last one stays up meanwhile)
+            fileSearch_.Query(qeff);
+            if (!fileHitsFor_.empty() && qeff.compare(0, fileHitsFor_.size(), fileHitsFor_) == 0) {
+                int nDir = 0, nFile = 0, topDirSc = 0;
+                std::wstring topDir;
+                std::vector<LItem> cand;
+                for (const FileHit& h : fileHits_) {
+                    if (!F.Allows(h)) continue;
+                    bool dup = false;
+                    for (const LItem& o : launchItems_) if (o.kind == LKind::File && _wcsicmp(o.target.c_str(), h.path.c_str()) == 0) dup = true;
+                    if (dup) continue;
+                    std::wstring low = h.name;
+                    for (auto& c : low) c = (wchar_t)towlower(c);
+                    std::wstring stem = low;
+                    if (!h.isDir) { const size_t dot = stem.find_last_of(L'.'); if (dot != std::wstring::npos && dot > 0) stem.resize(dot); }
+                    int sc = std::max(LauncherNameScore(stem, ql), LauncherNameScore(low, ql));
+                    if (sc < 400) continue;  // loose or content-only matches are noise (a stray .h file for "choose a power plan")
+                    int score = (h.isDir ? 1500 : 1000) + sc;
+                    if (sc >= 1000) score = h.isDir ? 3600 : 3100;  // named exactly what you typed
+                    std::wstring pl = h.path;
+                    for (auto& c : pl) c = (wchar_t)towlower(c);
+                    if (pl.find(L"\\downloads\\") != std::wstring::npos) {
+                        const size_t dot = low.find_last_of(L'.');
+                        const std::wstring ex = dot == std::wstring::npos ? L"" : low.substr(dot);
+                        const bool junk = ex == L".exe" || ex == L".msi" || ex == L".zip" || ex == L".rar" || ex == L".7z" || ex == L".iso";
+                        score -= junk ? 150 : 30;  // the Downloads pile is mostly leftovers
+                    } else if (pl.find(L"\\desktop\\") != std::wstring::npos || pl.find(L"\\documents\\") != std::wstring::npos) {
+                        score += 60;
+                    }
+                    const auto& rc = cfg_.launcherRecent;  // things you opened before rise
+                    for (size_t r = 0; r < rc.size(); ++r)
+                        if (_wcsicmp(rc[r].c_str(), h.path.c_str()) == 0) { score += 320 - (int)r * 10; break; }
+                    LItem it;
+                    it.kind = LKind::File;
+                    it.isDir = h.isDir;
+                    it.title = h.name;
+                    std::wstring dir = h.path.substr(0, h.path.find_last_of(L'\\'));
+                    if (dir.size() > 58) dir = L"..." + dir.substr(dir.size() - 55);
+                    it.sub = dir;
+                    it.target = h.path;
+                    it.score = score;
+                    cand.push_back(std::move(it));
+                }
+                std::stable_sort(cand.begin(), cand.end(), [](const LItem& a, const LItem& b) { return a.score > b.score; });
+                for (LItem& it : cand) {
+                    if (it.isDir) { if (nDir >= 3) continue; ++nDir; }
+                    else { if (nFile >= 4) continue; ++nFile; }
+                    if (it.isDir && it.score > topDirSc) { topDirSc = it.score; topDir = it.target; }
+                    extra.push_back(std::move(it));
+                }
+                if (topDirSc >= 3000) {  // a folder named just like that: its newest files come next
+                    int k = 0;
+                    for (const FolderFile& f : RecentFilesIn(topDir, 3)) {
+                        bool dup = false;
+                        for (const LItem& o : extra) if (_wcsicmp(o.target.c_str(), f.path.c_str()) == 0) dup = true;
+                        if (dup) continue;
+                        LItem it;
+                        it.kind = LKind::File;
+                        it.title = f.name;
+                        it.sub = L"In " + topDir.substr(topDir.find_last_of(L'\\') + 1);
+                        it.target = f.path;
+                        it.score = topDirSc - 40 - k * 5;
+                        extra.push_back(std::move(it));
+                        ++k;
+                    }
+                }
+            }
+        }
+        if (!directOnly && !F.active && qeff.size() >= 3 && !haveDirect) {  // on request only: look inside the files
+            LItem it;
+            it.kind = LKind::Command;
+            it.cmd = kCmdContentSearch;
+            it.title = L"Search inside files for \u201C" + qeff + L"\u201D";
+            it.sub = L"Enter looks at the text in your documents";
+            it.target = qeff;
+            it.tag = L"Content";
+            it.score = 1;
+            extra.push_back(std::move(it));
+        }
+        if (haveDirect) { directItem.score = 9000; extra.push_back(std::move(directItem)); }
+        const size_t at = handoffs && launchItems_.size() >= 2 ? launchItems_.size() - 2 : launchItems_.size();  // above the two hand-offs at the bottom
+        launchItems_.insert(launchItems_.begin() + (long)at, extra.begin(), extra.end());
+        const size_t n = handoffs && launchItems_.size() >= 2 ? launchItems_.size() - 2 : launchItems_.size();
+        std::stable_sort(launchItems_.begin(), launchItems_.begin() + (long)n, [](const LItem& a, const LItem& b) { return a.score > b.score; });
+        for (LItem& it : launchItems_) {  // the small label on every row
+            switch (it.kind) {
+                case LKind::App: it.tag = L"App"; break;
+                case LKind::File: it.tag = it.isDir ? L"Folder" : L"File"; break;
+                case LKind::Web: it.tag = it.title.compare(0, 6, L"Search") == 0 ? L"" : L"Web"; break;
+                case LKind::Command:
+                    it.tag = it.cmd == kCmdSetting ? (it.target.compare(0, 12, L"ms-settings:") == 0 ? L"Setting" : L"Control Panel") : L"Command";
+                    break;
+                case LKind::Power: it.tag = L"Command"; break;
+                default: break;
+            }
+        }
+        QueryPerformanceCounter(&t1);
+        launchMs_ = (float)((double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)fq.QuadPart);
+    }
+    launchRows_.clear();
+    for (size_t i = 0; i < launchItems_.size(); ++i) {
+        const LItem& it = launchItems_[i];
+        LaunchRow r;
+        r.title = it.title;
+        r.sub = it.sub;
+        r.tag = it.tag;
+        r.kind = (int)it.kind;
+        r.cmd = it.cmd;
+        r.section = 0;
+        if (it.kind == LKind::App) FillIcon(it.target, r.icon);
+        else if (it.kind == LKind::File) FillIcon(L"T|" + it.target, r.icon);  // a preview of the file (loads in the background)
+        launchRows_.push_back(std::move(r));
+    }
+    if (empty != launchEmptyPrev_) { launchPopT_ = NowSec(); launchEmptyPrev_ = empty; }  // rows ease in again only when the view changes
+    if (resetSel) { launchSel_ = 0.f; launchTop_ = 0; }
+    else if (!keepKey.empty()) {
+        for (size_t i = 0; i < launchItems_.size(); ++i) {
+            const LItem& li = launchItems_[i];
+            if (li.target + L"\x1f" + li.title + L"\x1f" + std::to_wstring((int)li.kind) == keepKey) {
+                launchSel_ = (float)i;
+                launchTop_ = (int)i - keepOff;
+                break;
+            }
+        }
+    }
+    launchSel_ = std::clamp(launchSel_, 0.f, (float)std::max<int>((int)launchRows_.size() - 1, 0));
+    if (resetSel) launchAct_ = 0;
+    LauncherActHint();
+    launchTop_ = std::clamp(launchTop_, 0, std::max(0, (int)launchRows_.size() - kLnRowsVis));
+    if (launchOpen_) Retarget();  // the pill grows or shrinks to the list
+    StartAnim();
+    Invalidate();
+}
+
+bool NotchWindow::LauncherKey(WPARAM vk) {
+    const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0, ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    const int n = (int)launchRows_.size(), cur = (int)std::lround(launchSel_);
+    const bool empty = editText_.empty();
+    auto edited = [&] { launchConfirm_ = -1; LauncherQuery(); Invalidate(); };
+    auto browseUp = [&] { LauncherBrowseUp(); Invalidate(); };
+    auto browseIn = [&] {
+        if (cur >= 0 && cur < (int)launchItems_.size() && launchItems_[(size_t)cur].kind == LKind::File && launchItems_[(size_t)cur].isDir) {
+            launchBrowse_ = launchItems_[(size_t)cur].target;
+            editText_.clear();
+            editCaret_ = 0;
+            edited();
+        }
+    };
+    auto sp = [&](size_t i) { return iswspace(editText_[i]) != 0; };
+    switch (vk) {
+        case VK_RETURN:
+            if (launchAct_ > 0) {  // an action chosen with Tab
+                const auto acts = LauncherActions(cur);
+                if (launchAct_ <= (int)acts.size()) { const int id = acts[(size_t)launchAct_ - 1].first; launchAct_ = 0; LauncherAction(cur, id); return true; }
+            }
+            if (shift && LauncherAddToShelf(cur)) return true;  // Shift+Enter: put the file on the shelf instead of opening it
+            LauncherRun(cur, ctrl, shift);                      // ...and on an app it means "a new window"
+
+            return true;
+        case VK_ESCAPE:
+            if (!launchBrowse_.empty()) { launchBrowse_.clear(); editText_.clear(); editCaret_ = 0; edited(); }  // out of the folder
+            else if (!empty) { editText_.clear(); editCaret_ = 0; edited(); }
+            else CloseLauncher(false);
+            return true;
+        case VK_DOWN: if (!LauncherEmptyView()) LauncherSelect(cur + 1); return true;
+        case VK_UP: if (!LauncherEmptyView()) LauncherSelect(cur - 1); return true;
+        case VK_NEXT: if (!LauncherEmptyView()) LauncherSelect(cur + kLnRowsVis); return true;
+        case VK_PRIOR: if (!LauncherEmptyView()) LauncherSelect(cur - kLnRowsVis); return true;
+        case VK_TAB: {  // quick actions of the selected row; a row with none just moves the selection
+            const auto acts = LauncherActions(cur);
+            if (acts.empty()) { LauncherSelect(cur + (shift ? -1 : 1)); return true; }
+            const int m = (int)acts.size() + 1;
+            launchAct_ = (launchAct_ + (shift ? m - 1 : 1)) % m;
+            LauncherActHint();
+            Invalidate();
+            return true;
+        }
+        case VK_BACK:
+            if (!launchBrowse_.empty() && empty) { browseUp(); return true; }
+            if (ctrl) {  // Ctrl+Backspace: the word before the caret
+                int c = std::clamp(editCaret_, 0, (int)editText_.size());
+                const int end = c;
+                while (c > 0 && sp((size_t)c - 1)) --c;
+                while (c > 0 && !sp((size_t)c - 1)) --c;
+                editText_.erase((size_t)c, (size_t)(end - c));
+                editCaret_ = c;
+                edited();
+                return true;
+            }
+            return false;
+        case VK_DELETE:
+            if (ctrl) {  // Ctrl+Delete: the word after the caret
+                int c = std::clamp(editCaret_, 0, (int)editText_.size());
+                int e = c;
+                while (e < (int)editText_.size() && sp((size_t)e)) ++e;
+                while (e < (int)editText_.size() && !sp((size_t)e)) ++e;
+                editText_.erase((size_t)c, (size_t)(e - c));
+                edited();
+                return true;
+            }
+            return false;
+        case VK_LEFT:
+            if (!launchBrowse_.empty() && empty) { browseUp(); return true; }
+            if (empty) { LauncherSelect(cur - 1); return true; }
+            if (ctrl) {
+                int c = std::clamp(editCaret_, 0, (int)editText_.size());
+                while (c > 0 && sp((size_t)c - 1)) --c;
+                while (c > 0 && !sp((size_t)c - 1)) --c;
+                editCaret_ = c;
+                Invalidate();
+                return true;
+            }
+            return false;
+        case VK_RIGHT:
+            if (!launchBrowse_.empty() && empty) { browseIn(); return true; }
+            if (empty) { LauncherSelect(cur + 1); return true; }
+            if (ctrl) {
+                int c = std::clamp(editCaret_, 0, (int)editText_.size());
+                while (c < (int)editText_.size() && sp((size_t)c)) ++c;
+                while (c < (int)editText_.size() && !sp((size_t)c)) ++c;
+                editCaret_ = c;
+                Invalidate();
+                return true;
+            }
+            return false;
+        default: (void)n; return false;
+    }
+}
+
+int NotchWindow::LauncherHit(int x, int y) const {
+    float xl, yl;
+    ToPillLocal(x, y, xl, yl);
+    const float w = sw_.x, h = sh_.x;
+    const int n = (int)launchRows_.size();
+    if (n == 0) return -1;
+    if (editText_.empty()) {
+        for (int i = 0; i < n; ++i) {
+            const float tx = LnTileX(w, i, n);
+            if (xl >= tx && xl <= tx + kLnTileW && yl >= kLnTileY0 && yl <= kLnTileY0 + kLnTileH) return i;
+        }
+        return -1;
+    }
+    if (yl < kLnRowY0 || yl > h - 6.f || xl < 10.f || xl > w - 10.f) return -1;
+    const int i = (int)std::floor((yl - kLnRowY0) / kLnRowH + launchScrollPos_);
+    return i >= 0 && i < n ? i : -1;
+}
+
+bool NotchWindow::LauncherDoorHit(int x, int y) const {
+    if (!expanded_ || notifOpen_ || clipOpen_ || editMode_ || launchOpen_ || dormant_ || sop_.x < 0.5f || sh_.x < 100.f) return false;
+    float xl, yl;
+    ToPillLocal(x, y, xl, yl);
+    return xl >= 3.f && xl <= 31.f && yl >= 3.f && yl <= 29.f;
+}
+
+// Sleep needs the shutdown privilege; rundll32 alone often hibernates or does nothing.
+static void DoSleep() {
+    HANDLE tok = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) {
+        TOKEN_PRIVILEGES tp{};
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        if (LookupPrivilegeValueW(nullptr, SE_SHUTDOWN_NAME, &tp.Privileges[0].Luid)) AdjustTokenPrivileges(tok, FALSE, &tp, 0, nullptr, nullptr);
+        CloseHandle(tok);
+    }
+    using SetSuspendStateFn = BOOLEAN(WINAPI*)(BOOLEAN, BOOLEAN, BOOLEAN);
+    bool ok = false;
+    if (HMODULE m = LoadLibraryW(L"powrprof.dll")) {
+        if (auto fn = reinterpret_cast<SetSuspendStateFn>(GetProcAddress(m, "SetSuspendState"))) ok = fn(FALSE, TRUE, FALSE) != 0;
+        FreeLibrary(m);
+    }
+    if (!ok) ShellExecuteW(nullptr, L"open", L"rundll32.exe", L"powrprof.dll,SetSuspendState 0,1,0", nullptr, SW_HIDE);
+}
+
+// Puts a file result on the shelf (a shortcut from Recent is followed to the real file). The row says so for a moment.
+bool NotchWindow::LauncherAddToShelf(int idx) {
+    if (idx < 0 || idx >= (int)launchItems_.size() || idx >= (int)launchRows_.size()) return false;
+    const LItem& it = launchItems_[(size_t)idx];
+    if (it.kind != LKind::File || it.target.empty()) return false;
+    const std::wstring real = ResolveShortcut(it.target);
+    if (GetFileAttributesW(real.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+    std::vector<std::wstring> paths{real};
+    shelf_.Add(std::move(paths));
+    launchRows_[(size_t)idx].sub = L"Added to the shelf";
+    StartAnim();
+    Invalidate();
+    return true;
+}
+
+// Right-click on a launcher row.
+// The row's quick actions (Tab cycles them, the right-click menu lists them). id, label.
+std::vector<std::pair<int, std::wstring>> NotchWindow::LauncherActions(int idx) const {
+    std::vector<std::pair<int, std::wstring>> a;
+    if (idx < 0 || idx >= (int)launchItems_.size()) return a;
+    const LItem& it = launchItems_[(size_t)idx];
+    if (it.kind == LKind::App) {
+        a.push_back({6, L"Open new window"});
+        a.push_back({2, L"Run as administrator"});
+        const auto& pn = cfg_.launcherPins;
+        a.push_back(std::find(pn.begin(), pn.end(), it.target) != pn.end() ? std::make_pair(10, std::wstring(L"Unpin")) : std::make_pair(9, std::wstring(L"Pin to start")));
+    } else if (it.kind == LKind::File && !it.target.empty()) {
+        if (it.isDir) a.push_back({11, L"Browse folder"});
+        a.push_back({3, L"Add to shelf"});
+        if (!it.isDir) {
+            bool toPdf = false, toDocx = false, toJpg = false;
+            ConvertOptions(ResolveShortcut(it.target), toPdf, toDocx, toJpg);
+            if (toPdf) a.push_back({12, L"Convert to PDF"});
+            if (toDocx) a.push_back({13, L"Convert to Word"});
+            if (toJpg) a.push_back({14, L"Convert to JPG"});
+        }
+        a.push_back({4, L"Show in folder"});
+        a.push_back({5, L"Copy path"});
+    }
+    else if (it.kind == LKind::Clip) a.push_back(launchClipMode_ ? std::make_pair(7, std::wstring(L"Copy only")) : std::make_pair(8, std::wstring(L"Paste")));
+    return a;
+}
+
+// Puts the Tab hint (or the chosen action) on the selected row only.
+void NotchWindow::LauncherActHint() {
+    const int cur = (int)std::lround(launchSel_);
+    for (auto& r : launchRows_) { r.act.clear(); r.actOn = false; }
+    if (launchAct_ < 0) launchAct_ = 0;
+    if (cur < 0 || cur >= (int)launchRows_.size()) return;
+    const auto acts = LauncherActions(cur);
+    if (acts.empty()) { launchAct_ = 0; return; }
+    if (launchAct_ > (int)acts.size()) launchAct_ = 0;
+    launchRows_[(size_t)cur].act = launchAct_ > 0 ? L"\u21E5  " + acts[(size_t)launchAct_ - 1].second + L"  \u21B5" : L"Tab  actions";
+    launchRows_[(size_t)cur].actOn = launchAct_ > 0;
+}
+
+void NotchWindow::LauncherAction(int idx, int id) {
+    if (idx < 0 || idx >= (int)launchItems_.size()) return;
+    const LItem it = launchItems_[(size_t)idx];
+    switch (id) {
+        case 1: LauncherRun(idx, false); break;
+        case 2: LauncherRun(idx, true); break;
+        case 6: LauncherRun(idx, false, true); break;
+        case 3: LauncherAddToShelf(idx); break;
+        case 4: {
+            const std::wstring real = ResolveShortcut(it.target);
+            ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"/select,\"" + real + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+            CloseLauncher(true);
+            break;
+        }
+        case 5: shelf_.SetClipboardText(ResolveShortcut(it.target)); break;
+        case 12:
+        case 13:
+        case 14:
+            ShowToast(id == 12 ? L"Converting to PDF\u2026" : id == 13 ? L"Converting to Word\u2026" : L"Converting to JPG\u2026", IconKind::Tray, false, 2.5f);
+            ConvertAsync(hwnd_, WM_CONVERT, ResolveShortcut(it.target), id == 12 ? ConvTarget::Pdf : id == 13 ? ConvTarget::Docx : ConvTarget::Jpg);
+            break;
+        case 9:
+        case 10: {  // pin / unpin an app on the launcher's start view
+            auto& pn = cfg_.launcherPins;
+            pn.erase(std::remove(pn.begin(), pn.end(), it.target), pn.end());
+            if (id == 9) { pn.insert(pn.begin(), it.target); if (pn.size() > 6) pn.resize(6); }
+            cfg_.Save();
+            LauncherQuery(false);
+            break;
+        }
+        case 11:
+            launchBrowse_ = it.target;
+            editText_.clear();
+            editCaret_ = 0;
+            LauncherQuery();
+            break;
+        case 7: launchCopyOnly_ = true; LauncherRun(idx, false); launchCopyOnly_ = false; break;
+        case 8: launchPasteNext_ = true; LauncherRun(idx, false); launchPasteNext_ = false; break;
+        default: break;
+    }
+}
+
+void NotchWindow::LauncherRowMenu(int idx) {
+    if (idx < 0 || idx >= (int)launchItems_.size()) return;
+    LauncherSelect(idx);
+    std::vector<MenuEntry> m = {{1, L"Open", false, true, false}};
+    const auto acts = LauncherActions(idx);
+    if (!acts.empty()) m.push_back({0, L"", false, true, true});
+    for (const auto& a : acts) m.push_back({(UINT)a.first, a.second, false, true, false});
+    const UINT id = RunMenu(m);
+    if (!launchOpen_) return;
+    LauncherAction(idx, (int)id);
+}
+
+static std::wstring AppKey(const std::wstring& app) {
+    std::wstring k = app;
+    for (auto& c : k) c = (wchar_t)towlower(c);
+    return k;
+}
+
+// Right-click on a notification row: how this app's notifications behave from now on (saved as a rule in config.json).
+void NotchWindow::ShowNotifMenu(int idx) {
+    if (idx < 0 || idx >= (int)notifs_.size()) return;
+    const std::wstring app = notifs_[(size_t)idx].app;
+    const std::wstring key = AppKey(app);
+    int cur = 0;  // 0 show, 1 bell only, 2 mute, 3 quiet for a while
+    long long until = 0;
+    for (const auto& r : cfg_.notifRules) {
+        const size_t eq = r.rfind(L'=');
+        if (eq == std::wstring::npos || r.compare(0, eq, key) != 0) continue;
+        std::wstring v = r.substr(eq + 1);
+        const size_t at = v.find(L'@');
+        if (at != std::wstring::npos) {
+            until = wcstoll(v.c_str() + at + 1, nullptr, 10);
+            if ((long long)time(nullptr) >= until) { cur = 0; continue; }
+            cur = 3;
+            continue;
+        }
+        cur = v == L"mute" ? 2 : v == L"bell" ? 1 : 0;
+    }
+    const long long now = (long long)time(nullptr);
+    const int pv = PreviewModeFor(app);
+    bool pvOwn = false;
+    for (const auto& r : cfg_.notifRules) {
+        const size_t eq = r.rfind(L'=');
+        if (eq != std::wstring::npos && r.compare(0, eq, key + L"#preview") == 0) pvOwn = true;
+    }
+    std::vector<MenuEntry> m = {{1, L"Show banners for " + app, cur == 0, true, false},
+                                {2, L"Bell only for " + app + L" (no banner)", cur == 1, true, false},
+                                {5, L"Quiet for 1 hour", cur == 3 && until - now <= 3700, true, false},
+                                {6, L"Quiet until tomorrow", cur == 3 && until - now > 3700, true, false},
+                                {3, L"Mute " + app, cur == 2, true, false},
+                                {0, L"", false, true, true},
+                                {10, L"Banner shows sender and message", pv == 0, true, false},
+                                {11, L"Banner shows the sender only", pv == 1, true, false},
+                                {12, L"Banner shows just the logo", pv == 2, true, false},
+                                {13, L"Banner text: use the default", !pvOwn, true, false},
+                                {0, L"", false, true, true},
+                                {7, L"Clear all from " + app, false, true, false},
+                                {4, L"Remove this notification", false, true, false}};
+    const UINT id = RunMenu(m);
+    if ((id >= 1 && id <= 3) || id == 5 || id == 6) {
+        auto& rules = cfg_.notifRules;
+        rules.erase(std::remove_if(rules.begin(), rules.end(), [&](const std::wstring& r) {
+            const size_t eq = r.rfind(L'=');
+            return eq != std::wstring::npos && r.compare(0, eq, key) == 0;
+        }), rules.end());
+        std::wstring toast;
+        if (id == 2) { rules.push_back(key + L"=bell"); toast = L"Bell only for " + app; }
+        else if (id == 3) { rules.push_back(key + L"=mute"); toast = L"Muted " + app; }
+        else if (id == 5) { rules.push_back(key + L"=bell@" + std::to_wstring(now + 3600)); toast = app + L" quiet for 1 hour"; }
+        else if (id == 6) {
+            time_t t = time(nullptr);
+            tm lt{};
+            localtime_s(&lt, &t);
+            if (lt.tm_hour >= 8) lt.tm_mday += 1;
+            lt.tm_hour = 8; lt.tm_min = 0; lt.tm_sec = 0; lt.tm_isdst = -1;
+            rules.push_back(key + L"=bell@" + std::to_wstring((long long)mktime(&lt)));
+            toast = app + L" quiet until tomorrow";
+        } else toast = L"Banners on for " + app;
+        cfg_.Save();
+        ShowToast(toast, IconKind::Bell, false, 1.6f);
+    } else if (id >= 10 && id <= 13) {
+        auto& rules = cfg_.notifRules;
+        const std::wstring pk = key + L"#preview";
+        rules.erase(std::remove_if(rules.begin(), rules.end(), [&](const std::wstring& r) {
+            const size_t eq = r.rfind(L'=');
+            return eq != std::wstring::npos && r.compare(0, eq, pk) == 0;
+        }), rules.end());
+        if (id != 13) rules.push_back(pk + L"=" + std::to_wstring(id - 10));
+        cfg_.Save();
+        ShowToast(id == 13 ? L"Banner text: default for " + app : L"Banner text changed for " + app, IconKind::Bell, false, 1.8f);
+        Retarget();
+    } else if (id == 7) {
+        DismissApp(app);
+    } else if (id == 4 && idx < (int)notifs_.size()) {
+        DismissNotif((size_t)idx);
+    }
+    ArmHoverIfOver();
+}
+
+void NotchWindow::LauncherBrowseUp() {  // one folder up; out of browsing at the top of a drive
+    const size_t sl = launchBrowse_.find_last_of(L'\\');
+    if (sl == std::wstring::npos || sl < 3) launchBrowse_.clear();
+    else launchBrowse_.resize(sl);
+    editText_.clear();
+    editCaret_ = 0;
+    launchConfirm_ = -1;
+    LauncherQuery();
+}
+
+void NotchWindow::LauncherRun(int idx, bool admin, bool newWindow) {
+    if (idx < 0 || idx >= (int)launchItems_.size()) return;
+    const LItem it = launchItems_[(size_t)idx];
+    if (it.cmd == kCmdBrowseUp) { LauncherBrowseUp(); return; }  // stays open
+    if (it.kind == LKind::Calc && !launchBrowse_.empty()) return;  // the "empty folder" note
+    if (it.confirm) {  // restart / shut down / sign out: a second Enter within 3 s
+        const double now = NowSec();
+        if (launchConfirm_ != idx || now - launchConfirmT_ > 3.0) {
+            launchConfirm_ = idx;
+            launchConfirmT_ = now;
+            SetTimer(hwnd_, IDT_LAUNCHCONF, 3100, nullptr);
+            StartAnim();
+            Invalidate();
+            return;
+        }
+    }
+    launchConfirm_ = -1;
+    bool opened = false;  // something else is taking the foreground: do not hand it back to the old window
+    switch (it.kind) {
+        case LKind::App: {
+            LauncherLearn(editText_, it.target);
+            auto& rc = cfg_.launcherRecent;
+            rc.erase(std::remove(rc.begin(), rc.end(), it.target), rc.end());
+            rc.insert(rc.begin(), it.target);
+            if (rc.size() > 12) rc.resize(12);
+            cfg_.Save();
+            if (admin) ShellExecuteW(hwnd_, L"runas", it.target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            else ActivateApp(it.target, newWindow);
+            opened = true;
+            break;
+        }
+        case LKind::File:
+        case LKind::Web:
+        case LKind::FileSearch:
+            if (it.kind == LKind::File) {  // remembered: things you open rise next time
+                auto& rc = cfg_.launcherRecent;
+                rc.erase(std::remove(rc.begin(), rc.end(), it.target), rc.end());
+                rc.insert(rc.begin(), it.target);
+                if (rc.size() > 30) rc.resize(30);
+                cfg_.Save();
+            }
+            ShellExecuteW(hwnd_, L"open", it.target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            opened = true;
+            break;
+        case LKind::Calc:
+            if (OpenClipboard(hwnd_)) {
+                EmptyClipboard();
+                const size_t bytes = (it.target.size() + 1) * sizeof(wchar_t);
+                if (HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
+                    if (void* p = GlobalLock(g)) { memcpy(p, it.target.c_str(), bytes); GlobalUnlock(g); }
+                    if (!SetClipboardData(CF_UNICODETEXT, g)) GlobalFree(g);
+                }
+                CloseClipboard();
+            }
+            break;
+        case LKind::Clip: {
+            const auto& clips = shelf_.Clips();
+            for (size_t i = 0; i < clips.size(); ++i)
+                if (clips[i].id == it.clipId) { shelf_.CopyClip(i); break; }
+            // from ">" (or the Paste action) it goes straight into the app you came from
+            if ((launchClipMode_ || launchPasteNext_) && !launchCopyOnly_ && prevFg_ && IsWindow(prevFg_)) pastePending_ = true;
+            break;
+        }
+        case LKind::Command:
+        case LKind::Power:
+            LauncherCommand(it);
+            if (it.cmd == kCmdCalc) opened = true;
+            break;
+    }
+    if (opened) prevFg_ = nullptr;
+    CloseLauncher(true);
+    if (pastePending_) SetTimer(hwnd_, IDT_PASTE, 180, nullptr);  // once focus is back in that app
+}
+
+void NotchWindow::LauncherCommand(const LItem& it) {
+    auto run = [&](const wchar_t* exe, const wchar_t* args) { ShellExecuteW(nullptr, L"open", exe, args, nullptr, SW_HIDE); };
+    switch (it.cmd) {
+        case kCmdPlayPause: media_.PlayPause(); break;
+        case kCmdNext: media_.Next(); break;
+        case kCmdPrev: media_.Prev(); break;
+        case kCmdMuteApp:
+            if (MediaActive()) { RefreshVolume(); ToggleMute(); }
+            break;
+        case kCmdMuteMic: MicToggleMute(); PollMic(); break;
+        case kCmdDnd:
+            if (userDnd_) { ClearDnd(); ShowToast(L"Do Not Disturb off", IconKind::Bell, false, 1.6f); }
+            else { SetDnd(0); ShowToast(L"Do Not Disturb on", IconKind::Bell, false, 1.6f); }
+            break;
+        case kCmdLyrics:
+            ToggleLyrics();
+            ShowToast(lyricsOn_ ? L"Lyrics on" : L"Lyrics off", IconKind::Lyrics, false, 1.4f);
+            break;
+        case kCmdHide: launchRestoreHidden_ = false; SetUserHidden(true); break;
+        case kCmdTimer:
+            if (tmAlert_) TmDismiss();
+            SetTmMode(0);
+            if (tmRunning_) TmToggle();
+            tmSavedTimerMs_ = tmTotalMs_ = tmRemainMs_ = (int64_t)it.num;
+            tmStarted_ = false;
+            TmToggle();
+            break;
+        case kCmdStopwatch:
+            if (tmAlert_) TmDismiss();
+            SetTmMode(1);
+            TmReset();
+            TmToggle();
+            break;
+        case kCmdFocus:
+            if (tmAlert_) TmDismiss();
+            SetTmMode(2);
+            TmReset();
+            TmToggle();
+            break;
+        case kCmdVolume:
+            if (MediaActive()) { volume_ = (float)it.num; AppVolumeSet(mi_.srcApp, volume_); Invalidate(); }
+            break;
+        case kCmdCalc: ShellExecuteW(nullptr, L"open", L"calc.exe", nullptr, nullptr, SW_SHOWNORMAL); break;
+        case kCmdContentSearch:  // stays open: the box becomes "c: words"
+            editText_ = L"c: " + it.target;
+            editCaret_ = (int)editText_.size();
+            LauncherQuery();
+            return;
+        case kCmdCurrency:
+            ShowToast(L"Getting the rate\u2026", IconKind::Clock, false, 2.f);
+            CurrencyAsync(hwnd_, WM_CURRENCY, it.target);
+            break;
+        case kCmdSetting: {
+            const std::wstring& t = it.target;
+            const bool cpl = t.size() > 4 && _wcsicmp(t.c_str() + t.size() - 4, L".cpl") == 0;
+            if (cpl) {  // Control Panel items are opened by control.exe (a bare .cpl is not reliably launchable)
+                const HINSTANCE r = ShellExecuteW(nullptr, L"open", L"control.exe", t.c_str(), nullptr, SW_SHOWNORMAL);
+                if ((INT_PTR)r <= 32) ShellExecuteW(nullptr, L"open", L"rundll32.exe", (L"shell32.dll,Control_RunDLL " + t).c_str(), nullptr, SW_SHOWNORMAL);
+            } else {
+                const HINSTANCE r = ShellExecuteW(nullptr, L"open", t.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                if ((INT_PTR)r <= 32 && t.compare(0, 12, L"ms-settings:") != 0)  // a tool that failed to start: try it through cmd
+                    ShellExecuteW(nullptr, L"open", L"cmd.exe", (L"/c start \"\" \"" + t + L"\"").c_str(), nullptr, SW_HIDE);
+            }
+            break;
+        }
+        case kCmdRadioWifi: RadioAsync(hwnd_, WM_RADIO, kRadioToggleWifi); break;
+        case kCmdRadioBt: RadioAsync(hwnd_, WM_RADIO, kRadioToggleBt); break;
+        case kCmdLock: LockWorkStation(); break;
+        case kCmdSleep: DoSleep(); break;
+        case kCmdRestart: run(L"shutdown.exe", L"/r /t 0"); break;
+        case kCmdShutdown: run(L"shutdown.exe", L"/s /t 0"); break;
+        case kCmdSignOut: run(L"shutdown.exe", L"/l"); break;
+        default: break;
+    }
+}
+
 // ---- zip-name editor -----------------------------------------------------------------------
 void NotchWindow::BeginEdit(int mode, const std::wstring& text, uint32_t itemId) {
     if (OnClipSlide() && view_ != 2) GoTo(slideIndex_, 2);  // the name field needs the full width
@@ -1602,6 +3059,7 @@ void NotchWindow::EndEdit(bool commit) {
     if (!editMode_) return;
     const int mode = editMode_;
     editMode_ = 0;  // cleared first: WM_KILLFOCUS below must not re-enter
+    if (mode == 4) { launchOpen_ = false; launchConfirm_ = -1; fileSearch_.Cancel(); }  // the launcher folds away (its rows linger until the fade ends)
     LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
     SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE);
     if (commit) {
@@ -1617,7 +3075,14 @@ void NotchWindow::EndEdit(bool commit) {
     }
     if (prevFg_ && IsWindow(prevFg_)) SetForegroundWindow(prevFg_);  // give focus back to the user's app
     prevFg_ = nullptr;
-    if (expanded_ && !CursorOverPill()) ArmCollapse();
+    if (mode == 4) {
+        const bool col = launchCollapseOnClose_;
+        launchCollapseOnClose_ = false;
+        if (launchRestoreHidden_) { launchRestoreHidden_ = false; SetUserHidden(true); }          // it was hidden: grow, then tuck away again
+        else if (col || launchFromCollapsed_ || !CursorOverPill()) Collapse();                    // back to the idle notch, not to a slide
+        Retarget();
+        StartAnim();
+    } else if (expanded_ && !CursorOverPill()) ArmCollapse();
     Invalidate();
 }
 
@@ -1626,6 +3091,16 @@ void NotchWindow::OnChar(wchar_t ch) {
         if (ch >= L'0' && ch <= L'9') {
             if (editSelAll_) { editText_.clear(); editSelAll_ = false; }
             if (editText_.size() < 6 && !(editText_.empty() && ch == L'0')) editText_.push_back(ch);
+            Invalidate();
+        }
+        return;
+    }
+    if (editMode_ == 4) {
+        if (ch >= 32 && ch != 127 && editText_.size() < 80) {
+            editText_.insert((size_t)std::clamp(editCaret_, 0, (int)editText_.size()), 1, ch);
+            ++editCaret_;
+            launchConfirm_ = -1;
+            LauncherQuery();
             Invalidate();
         }
         return;
@@ -1645,6 +3120,7 @@ void NotchWindow::OnChar(wchar_t ch) {
 
 void NotchWindow::OnKeyDown(WPARAM vk) {
     if (!editMode_) return;
+    if (editMode_ == 4 && LauncherKey(vk)) return;
     if (editMode_ == 3) {
         if (vk == VK_RETURN) EndEdit(true);
         else if (vk == VK_ESCAPE) EndEdit(false);
@@ -1677,7 +3153,7 @@ void NotchWindow::OnKeyDown(WPARAM vk) {
                         if (const wchar_t* t = static_cast<const wchar_t*>(GlobalLock(g))) {
                             if (editSelAll_) clearAll();
                             for (size_t k = 0; t[k] && k < 100 && editText_.size() < 100; ++k) {
-                                if (t[k] < 32 || wcschr(L"\\/:*?\"<>|", t[k])) continue;
+                                if (t[k] < 32 || (editMode_ != 4 && wcschr(L"\\/:*?\"<>|", t[k]))) continue;
                                 editText_.insert((size_t)editCaret_++, 1, t[k]);
                             }
                             GlobalUnlock(g);
@@ -1689,6 +3165,7 @@ void NotchWindow::OnKeyDown(WPARAM vk) {
                 return;
             }
     }
+    if (editMode_ == 4) { launchConfirm_ = -1; LauncherQuery(); }
     Invalidate();
 }
 
@@ -1831,7 +3308,11 @@ UINT NotchWindow::RunMenu(const std::vector<MenuEntry>& entries) {
     for (const MenuEntry& e : entries) items.push_back({e.id, e.text, e.checked, e.enabled, e.sep});
     POINT p;
     GetCursorPos(&p);
+    menuOpen_ = true;
+    KillTimer(hwnd_, IDT_HOVER_OUT);
     const UINT id = ShowPopupMenu(hwnd_, p, items, dpi_ / 96.f);  // our own black popup: never takes focus, so nothing to give back
+    menuOpen_ = false;
+    if (expanded_ && !CursorOverPill()) ArmCollapse();  // the pointer may have wandered off while the menu was open
     return id;
 }
 
@@ -1996,6 +3477,33 @@ void NotchWindow::ClearDnd() {
     Invalidate();
 }
 
+// Fixes whatever stops notification reading: blocked -> Windows' own switch; no identity -> run the one-time registration.
+void NotchWindow::SetupNotifications() {
+    if (notifListener_.GetState() == NotifListener::State::Denied) {
+        ShellExecuteW(nullptr, L"open", L"ms-settings:privacy-notifications", nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring dir = exe;
+    dir.resize(dir.find_last_of(L'\\') == std::wstring::npos ? 0 : dir.find_last_of(L'\\'));
+    const std::wstring easy = dir + L"\\enable-notifications.ps1";  // the installer's signed package: no Windows SDK needed
+    if (GetFileAttributesW(easy.c_str()) != INVALID_FILE_ATTRIBUTES && GetFileAttributesW((dir + L"\\mydock.msix").c_str()) != INVALID_FILE_ATTRIBUTES) {
+        if (MessageBoxW(hwnd_, L"Windows will ask for permission once.\nAfterwards quit mydock from the tray and start it again.\n\nContinue?", L"Allow notification reading", MB_OKCANCEL | MB_ICONINFORMATION) != IDOK) return;
+        const std::wstring a = L"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + easy + L"\"";
+        ShellExecuteW(nullptr, L"runas", L"powershell.exe", a.c_str(), dir.c_str(), SW_HIDE);
+        return;
+    }
+    const std::wstring script = dir + L"\\register.ps1";
+    if (GetFileAttributesW(script.c_str()) == INVALID_FILE_ATTRIBUTES || GetFileAttributesW((dir + L"\\AppxManifest.xml").c_str()) == INVALID_FILE_ATTRIBUTES) {
+        MessageBoxW(hwnd_, L"register.ps1 and AppxManifest.xml need to be in the same folder as mydock.exe.\nThey come with the download (the 'package' files).", L"mydock", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    if (MessageBoxW(hwnd_, L"Windows will ask for permission once, then a setup window runs.\nWhen it says \"Registered\", quit mydock and start it again.\n\nContinue?", L"Set up notification reading", MB_OKCANCEL | MB_ICONINFORMATION) != IDOK) return;
+    const std::wstring args = L"-NoProfile -ExecutionPolicy Bypass -NoExit -File \"" + script + L"\"";
+    ShellExecuteW(nullptr, L"runas", L"powershell.exe", args.c_str(), dir.c_str(), SW_SHOWNORMAL);
+}
+
 void NotchWindow::ShowContextMenu() {
     // milliseconds until the next 08:00 local time (for "until tomorrow")
     auto msUntil8 = [] {
@@ -2028,8 +3536,20 @@ void NotchWindow::ShowContextMenu() {
         m.push_back({23, L"Do Not Disturb until I turn it off", false, true, false});
     }
     m.push_back({0, L"", false, true, true});
-    m.push_back({6, L"Show FPS", showFps_, true, false});
-    m.push_back({3, L"Test notification", false, true, false});
+    {   // reading other apps' notifications: say plainly what state it is in, and offer the fix
+        using NS = NotifListener::State;
+        const NS ns = cfg_.notifListen ? notifListener_.GetState() : NS::Off;
+        const wchar_t* line = !cfg_.notifListen ? L"Reading notifications: turned off in settings"
+                            : ns == NS::On ? L"Reading notifications: on"
+                            : ns == NS::NoIdentity ? L"Reading notifications: needs one-time setup"
+                            : ns == NS::Denied ? L"Reading notifications: blocked in Windows"
+                            : ns == NS::Failed ? L"Reading notifications: failed to start"
+                            : L"Reading notifications: starting\u2026";
+        m.push_back({40, line, false, false, false});
+        if (cfg_.notifListen && (ns == NS::NoIdentity || ns == NS::Denied || ns == NS::Failed))
+            m.push_back({41, ns == NS::Denied ? L"Allow in Windows settings\u2026" : L"Set up notification reading\u2026", false, true, false});
+    }
+    m.push_back({42, L"Settings\u2026", false, true, false});
     m.push_back({4, L"Mark all read", false, unread_ != 0, false});
     m.push_back({5, L"Clear notifications", false, notifHist_, false});
     m.push_back({0, L"", false, true, true});
@@ -2043,8 +3563,15 @@ void NotchWindow::ShowContextMenu() {
         case 22: SetDnd(msUntil8()); break;
         case 23: SetDnd(0); break;
         case 30: SetUserHidden(!userHidden_); break;
-        case 6: showFps_ = !showFps_; Invalidate(); break;
-        case 3: NotifyArrived(); break;
+        case 41: SetupNotifications(); break;
+        case 42: {  // the settings app lives next to mydock.exe
+            wchar_t exe[MAX_PATH];
+            GetModuleFileNameW(nullptr, exe, MAX_PATH);
+            std::wstring d = exe;
+            d.resize(d.find_last_of(L'\\') == std::wstring::npos ? 0 : d.find_last_of(L'\\'));
+            ShellExecuteW(nullptr, L"open", (d + L"\\mydock_control.exe").c_str(), nullptr, d.c_str(), SW_SHOWNORMAL);
+            break;
+        }
         case 4: MarkNotifsRead(); break;
         case 5: ClearNotifs(); break;
         default: break;
@@ -2123,6 +3650,14 @@ void NotchWindow::ShowTileMenu(int tileIdx) {
                                 {0, L"", false, true, true},
                                 {4, zipLbl, false, !shelf_.ZipBusy() && !zip, false}};
     if (zip && nsel == 1) m.push_back({5, L"Rename", false, true, false});
+    if (nsel == 1 && !items[(size_t)tileIdx].isDir && !zip) {  // convert: the result lands on the shelf
+        bool toPdf = false, toDocx = false, toJpg = false;
+        ConvertOptions(items[(size_t)tileIdx].path, toPdf, toDocx, toJpg);
+        if (toPdf || toDocx || toJpg) m.push_back({0, L"", false, true, true});
+        if (toPdf) m.push_back({7, L"Convert to PDF", false, true, false});
+        if (toDocx) m.push_back({8, L"Convert to Word", false, true, false});
+        if (toJpg) m.push_back({9, L"Convert to JPG", false, true, false});
+    }
     m.push_back({0, L"", false, true, true});
     m.push_back({6, rmLbl, false, true, false});
     const UINT id = RunMenu(m);
@@ -2146,6 +3681,12 @@ void NotchWindow::ShowTileMenu(int tileIdx) {
             BeginEdit(2, base, tid);
             break;
         }
+        case 7:
+        case 8:
+        case 9:
+            ShowToast(id == 7 ? L"Converting to PDF\u2026" : id == 8 ? L"Converting to Word\u2026" : L"Converting to JPG\u2026", IconKind::Tray, false, 2.5f);
+            ConvertAsync(hwnd_, WM_CONVERT, path, id == 7 ? ConvTarget::Pdf : id == 8 ? ConvTarget::Docx : ConvTarget::Jpg, true);
+            break;
         case 6: {
             const std::vector<uint32_t> ids = SelectedIds();
             for (size_t k = ids.size(); k-- > 0;) {
@@ -2177,8 +3718,13 @@ void NotchWindow::NotifyArrived() {
     static int n = 0;
     const auto& a = apps[n % 5];
     AddNotification(a.app, L"Test notification " + std::to_wstring(++n), a.target);
+    NotifyTail(true);
+}
+
+void NotchWindow::NotifyTail(bool banner) {
     if (notifOpen_) { notifs_.back().read = true; notifScrollT_ = 0.f; StartAnim(); return; }  // already looking at it
     ++unread_;
+    if (!banner) { SyncBanner(); StartAnim(); return; }  // "bell only": counted and listed, no banner
     if (expanded_) { chipT0_ = NowSec(); SetTimer(hwnd_, IDT_CHIP, (UINT)(kChipSec * 1000) + 60, nullptr); }
     notifHist_ = true;
     QueryPerformanceCounter(&notifT0_);
@@ -2190,8 +3736,179 @@ void NotchWindow::NotifyArrived() {
     StartAnim();
 }
 
-void NotchWindow::AddNotification(const std::wstring& app, const std::wstring& title, const std::wstring& target) {
+int NotchWindow::NotifMode(const NotifMsg& m) const {
+    std::wstring appKey = m.app;
+    for (auto& c : appKey) c = (wchar_t)towlower(c);
+    int mode = 0;  // 0 show, 1 bell only, 2 mute
+    for (const auto& r : cfg_.notifRules) {
+        const size_t eq = r.rfind(L'=');
+        if (eq == std::wstring::npos || r.compare(0, eq, appKey) != 0) continue;
+        std::wstring v = r.substr(eq + 1);
+        const size_t at = v.find(L'@');  // "bell@<epoch>": quiet only until then
+        if (at != std::wstring::npos) {
+            if ((long long)time(nullptr) >= wcstoll(v.c_str() + at + 1, nullptr, 10)) continue;
+            v.erase(at);
+        }
+        mode = v == L"mute" ? 2 : v == L"bell" ? 1 : 0;
+    }
+    return mode;
+}
+
+// lowercase letters and digits only: "Anna: Hi there!" and "anna hi there" compare equal
+static std::wstring NormText(const std::wstring& s) {
+    std::wstring o;
+    for (wchar_t c : s) if (iswalnum(c)) o.push_back((wchar_t)towlower(c));
+    return o;
+}
+
+static bool IsPhoneLink(const std::wstring& app) {
+    std::wstring a = app;
+    for (auto& c : a) c = (wchar_t)towlower(c);
+    return a.find(L"phone link") != std::wstring::npos || a.find(L"your phone") != std::wstring::npos;
+}
+
+static bool ForegroundIsChatApp() {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    if (!pid) return false;
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!p) return false;
+    wchar_t buf[MAX_PATH];
+    DWORD n = MAX_PATH;
+    std::wstring exe;
+    if (QueryFullProcessImageNameW(p, 0, buf, &n)) exe.assign(buf, n);
+    CloseHandle(p);
+    const size_t at = exe.find_last_of(L'\\');
+    if (at != std::wstring::npos) exe.erase(0, at + 1);
+    for (auto& c : exe) c = (wchar_t)towlower(c);
+    for (const wchar_t* k : {L"whatsapp", L"telegram", L"signal", L"discord", L"messenger", L"viber", L"wechat", L"line"})
+        if (exe.find(k) != std::wstring::npos) return true;
+    return false;
+}
+
+void NotchWindow::OnListenedNotif(std::unique_ptr<NotifMsg> m) {
+    if (!m) return;
+    if (m->removed) { RemoveWinNotif(m->id); return; }
+    if (NotifMode(*m) == 2) return;
+    if (IsPhoneLink(m->app)) {  // "You have multiple notifications from WhatsApp": show it as that app, with its own icon
+        const std::wstring pre = L"You have multiple notifications from ";
+        if (m->title.compare(0, pre.size(), pre) == 0 && m->title.size() > pre.size()) {
+            const std::wstring src = m->title.substr(pre.size());
+            m->title = src;
+            m->body = L"New messages";
+            std::vector<LItem> hits;
+            launcher_.Search(src, {}, hits);
+            for (const LItem& h : hits)
+                if (h.kind == LKind::App && _wcsicmp(h.title.c_str(), src.c_str()) == 0) { m->target = h.target; break; }
+        }
+    }
+    const ULONGLONG now = GetTickCount64();
+    const std::wstring body = NormText(m->body.empty() ? m->title : m->body);
+    const std::wstring all = NormText(m->title + m->body);
+    // The same message often comes from the chat app on this PC and from Phone Link. The desktop app wins:
+    // a Phone Link copy is dropped when the real one was seen in the last 30 s, and otherwise waits 1.5 s for it.
+    for (auto it = seenDesk_.begin(); it != seenDesk_.end();) it = now - it->t > 30000 ? seenDesk_.erase(it) : it + 1;
+    auto same = [&](const std::wstring& a2, const std::wstring& b2) {
+        return b2.size() >= 3 && (a2 == b2 || a2.find(b2) != std::wstring::npos);
+    };
+    if (IsPhoneLink(m->app)) {
+        for (const NotifSeen& s : seenDesk_)
+            if (same(all, s.body) || same(s.all, body)) return;  // already shown by the desktop app
+        heldPL_.emplace_back(std::move(m), now);
+        SetTimer(hwnd_, IDT_PLHOLD, 1500, nullptr);
+        return;
+    }
+    seenDesk_.push_back({all, body, now});
+    for (auto it = heldPL_.begin(); it != heldPL_.end();) {  // a held Phone Link copy of this one: the original arrived, drop the copy
+        const std::wstring pb = NormText(it->first->body.empty() ? it->first->title : it->first->body), pa = NormText(it->first->title + it->first->body);
+        if (same(pa, body) || same(all, pb)) it = heldPL_.erase(it);
+        else ++it;
+    }
+    DeliverNotif(std::move(m));
+}
+
+void NotchWindow::FlushHeldPL() {
+    const ULONGLONG now = GetTickCount64();
+    for (auto it = heldPL_.begin(); it != heldPL_.end();) {
+        if (now - it->second >= 1400) {
+            std::unique_ptr<NotifMsg> m = std::move(it->first);
+            it = heldPL_.erase(it);
+            DeliverNotif(std::move(m));
+        } else ++it;
+    }
+    if (heldPL_.empty()) KillTimer(hwnd_, IDT_PLHOLD);
+}
+
+void NotchWindow::DeliverNotif(std::unique_ptr<NotifMsg> m) {
+    int mode = NotifMode(*m);
+    if (mode == 2) return;
+    // An identical message twice within 8 s is shown once.
+    const uint64_t key = std::hash<std::wstring>{}(m->title + L"\x1f" + m->body);
+    const ULONGLONG now = GetTickCount64();
+    for (auto it = recentNotif_.begin(); it != recentNotif_.end();) {
+        if (now - it->second > 8000) it = recentNotif_.erase(it);
+        else if (it->first == key) return;
+        else ++it;
+    }
+    recentNotif_.emplace_back(key, now);
+    // A flood (a group chat catching up, a backlog after wake) must not machine-gun banners: after 4 in 2.5 s the rest only ring the bell.
+    for (auto it = notifBurst_.begin(); it != notifBurst_.end();) it = now - *it > 2500 ? notifBurst_.erase(it) : it + 1;
+    notifBurst_.push_back(now);
+    if (notifBurst_.size() > 4 && mode == 0) mode = 1;
+    if (mode == 0 && cfg_.phoneLinkQuiet && IsPhoneLink(m->app) && ForegroundIsChatApp()) mode = 1;  // you are reading that chat on this PC: Phone Link only rings the bell
+    if (!m->app.empty()) {  // the installed app of that name gives the surest icon (a toast's own app id sometimes resolves to a plain folder icon)
+        std::vector<LItem> hits;
+        launcher_.Search(m->app, {}, hits);
+        for (const LItem& h : hits)
+            if (h.kind == LKind::App && _wcsicmp(h.title.c_str(), m->app.c_str()) == 0) { m->target = h.target; break; }
+    }
+    std::wstring title = m->title.empty() ? m->body : m->title;
+    if (title.size() > 120) { title.resize(117); title += L"..."; }
+    std::wstring prev = m->title.empty() ? L"" : m->body;
+    if (!m->app.empty() && !m->title.empty() && _wcsicmp(m->title.c_str(), m->app.c_str()) == 0 && !m->body.empty()) {
+        // the app put its own name where the sender should be: the first line of the text is the sender
+        const size_t sp = m->body.find(L" / ");
+        title = sp == std::wstring::npos ? m->body : m->body.substr(0, sp);
+        prev = sp == std::wstring::npos ? L"" : m->body.substr(sp + 3);
+        if (title.size() > 120) { title.resize(117); title += L"..."; }
+    }
+    for (auto& ch : prev) if (ch == L'\r' || ch == L'\n' || ch == L'\t') ch = L' ';
+    if (prev.size() > 220) prev.resize(220);
+    AddNotification(m->app.empty() ? L"Notification" : m->app, title, m->target, m->id, prev);
+    if (m->silent) {  // old news: in the list, but read and silent
+        if (!notifs_.empty() && !notifs_.back().read) { notifs_.back().read = true; if (unread_ > 0) --unread_; }
+        notifHist_ = true;
+        SyncBanner();
+        Invalidate();
+        return;
+    }
+    NotifyTail(mode == 0);
+}
+
+// Cleared in Windows (swiped away, Clear all, opened there, or REPLACED by the app: chat apps swap their toast for the newest
+// message). It is marked read, but it stays in the notch list, so a friend's earlier texts do not vanish when the next one lands.
+// (It leaves the list only when you dismiss it here.)
+void NotchWindow::RemoveWinNotif(uint32_t id) {
+    if (!id) return;
+    for (size_t i = 0; i < notifs_.size(); ++i) {
+        if (notifs_[i].winId != id) continue;
+        if (!notifs_[i].read) {
+            notifs_[i].read = true;
+            if (unread_ > 0) --unread_;
+        }
+        notifs_[i].winId = 0;  // Windows no longer has it: nothing to dismiss there later
+        RebuildNotifRows();
+        SyncBanner();
+        StartAnim();
+        Invalidate();
+        return;
+    }
+}
+
+void NotchWindow::AddNotification(const std::wstring& app, const std::wstring& title, const std::wstring& target, uint32_t winId, const std::wstring& body) {
     NotifLine nl;
+    nl.winId = winId;
+    nl.body = body;
     nl.app = app;
     nl.title = title;
     nl.target = target;
@@ -2209,8 +3926,10 @@ void NotchWindow::AddNotification(const std::wstring& app, const std::wstring& t
         nl.iconKey = f->second.key;
         nl.icon = f->second.px;
     }
+    nl.when = (long long)time(nullptr);
     notifs_.push_back(std::move(nl));
     if (notifs_.size() > 50) notifs_.erase(notifs_.begin());
+    RebuildNotifRows();
 }
 
 void NotchWindow::ActivateNotif(size_t i) {
@@ -2224,14 +3943,277 @@ void NotchWindow::ActivateNotif(size_t i) {
     StartAnim();
 }
 
-int NotchWindow::NotifRowAt(int x, int y) const {
+int NotchWindow::NotifRowAt(int x, int y, int* part) const {
     float xl, yl;
     ToPillLocal(x, y, xl, yl);
-    const float top = 40.f, rowH = 38.f, bottom = sh_.x - 12.f;
+    if (part) *part = 0;
+    const float top = kNotifTop, bottom = sh_.x - 8.f;
     if (!notifOpen_ || yl < top || yl > bottom || xl < 10.f || xl > sw_.x - 10.f) return -1;
-    const int i = (int)std::floor((yl - top) / rowH + notifScroll_);
-    const int n = (int)notifs_.size();
-    return (i < 0 || i >= n) ? -1 : n - 1 - i;
+    const float f = (yl - top) / kNotifRowH + notifScroll_;
+    const int i = (int)std::floor(f);
+    if (i < 0 || i >= (int)nrows_.size()) return -1;
+    const float ry = (f - (float)i) * kNotifRowH;  // inside the row card (2 .. rowH-8)
+    if (ry > kNotifRowH - 6.f) return -1;
+    if (part) {
+        const float cr = sw_.x - 10.f, by = 2.f + 15.f;
+        auto hitAt = [&](float cx) { return std::fabs(xl - cx) <= 13.f && std::fabs(ry - by) <= 13.f; };
+        if (hitAt(cr - 24.f)) *part = 1;
+        else if (hitAt(cr - 52.f)) *part = 2;
+        else if (nrows_[(size_t)i].kind == 1 && xl >= cr - 56.f && xl <= cr - 4.f && ry >= kNotifRowH - 32.f) *part = 3;  // the "+3" / "-4" chip folds and unfolds the stack
+    }
+    return i;
+}
+
+// ---- Control Center slide
+bool NotchWindow::OnControlsSlide() const {
+    return expanded_ && slideIndex_ >= 0 && slideIndex_ < (int)slideIds_.size() && slideIds_[slideIndex_] == L"controls" &&
+           std::fabs(sslide_.x - (float)slideIndex_) < 0.05f && !clipOpen_ && !launchOpen_ && !editMode_;
+}
+
+int NotchWindow::CtrlHitAt(int x, int y) const {
+    if (!OnControlsSlide()) return -1;
+    float xl, yl;
+    ToPillLocal(x, y, xl, yl);
+    const float w = sw_.x;
+    if (std::fabs(yl - kCtrlVolY) <= 13.f) {
+        if (xl >= 24.f && xl <= 50.f) return 101;
+        if (xl >= kCtrlVolPad - 8.f && xl <= w - kCtrlVolPad + 8.f) return 100;
+    }
+    if (std::fabs(yl - kCtrlStatsY) <= 9.f && xl >= 24.f && xl <= w - 24.f) {
+        if (ctrlBright_ >= 0.f) return xl >= kCtrlVolPad - 8.f && xl <= w - kCtrlVolPad + 8.f ? 103 : -1;
+        return 102;
+    }
+    if (ctrlPanelA_ > 0.5f) {
+        for (size_t i = 0; i < ctrlApps_.size() && i < 3; ++i) {
+            const float y0 = kCtrlAppY0 + (float)i * kCtrlAppStep;
+            if (yl >= y0 && yl <= y0 + 17.f && xl >= w - 92.f && xl <= w - 30.f) return 200 + (int)i;
+        }
+        return -1;
+    }
+    for (int r = 0; r < 2; ++r)
+        if (yl >= CtrlTileY(r) && yl <= CtrlTileY(r) + kCtrlTileH)
+            for (int c = 0; c < kCtrlCols; ++c)
+                if (xl >= CtrlTileX(w, c) && xl <= CtrlTileX(w, c) + kCtrlTileW) return r * kCtrlCols + c;
+    return -1;
+}
+
+// The speakers, mic, power plan and the CPU / RAM numbers are only looked at while this slide is on screen (about once a
+// second, from its own timer); nothing runs when it is not.
+void NotchWindow::RefreshCtrl(bool force) {
+    if (!force && (ctrlDrag_ || NowSec() - ctrlT_ < 0.5)) return;
+    ctrlT_ = NowSec();
+    if (!ctrlTimer_) { SetTimer(hwnd_, IDT_CTRL, 1000, nullptr); ctrlTimer_ = true; }
+    const SysVol sv = SysVolumeGet();
+    if (!ctrlDrag_) {
+        ctrlVol_ = sv.ok ? sv.level : -1.f;
+        ctrlMuted_ = sv.ok && sv.muted;
+    }
+    const MicInfo mi = MicQuery();
+    ctrlMic_ = !mi.present ? -1 : mi.muted ? 1 : 0;
+    cpuPct_ = CpuPercent();
+    ramPct_ = RamPercent();
+    powerMode_ = PowerModeGet();
+    batt_ = BatteryStatus();
+    if (!brightNone_ && !ctrlBrDrag_ && NowSec() - brightT_ > 4.0) {  // laptop brightness, on a worker thread
+        brightT_ = NowSec();
+        BrightnessAsync(hwnd_, WM_BRIGHT, -1);
+    }
+    if (!radioBusy_ && NowSec() - radioT_ > 3.0) {  // Wi-Fi / Bluetooth state, on a worker thread
+        radioBusy_ = true;
+        radioT_ = NowSec();
+        RadioAsync(hwnd_, WM_RADIO, kRadioQuery);
+    }
+    if (ctrlPanel_) {
+        ctrlApps_.clear();
+        for (const AppMem& m : TopApps(3)) ctrlApps_.push_back(CtrlApp{m.title, m.exe, m.mb});
+    }
+    if (ctrlConfirm_ >= 0 && NowSec() - ctrlConfirmT_ > 3.0) ctrlConfirm_ = -1;
+    if (force) { StartAnim(); Invalidate(); }
+}
+
+void NotchWindow::SetBrightAt(int x) {
+    float xl, yl;
+    ToPillLocal(x, 0, xl, yl);
+    const float x0 = kCtrlVolPad, x1 = sw_.x - kCtrlVolPad;
+    const float v = std::clamp((xl - x0) / std::max(1.f, x1 - x0), 0.05f, 1.f);  // never fully dark
+    if (ctrlBright_ >= 0.f && std::fabs(v - ctrlBright_) < 0.01f) return;
+    ctrlBright_ = v;
+    BrightnessAsync(hwnd_, WM_BRIGHT, (int)std::lround(v * 100.f));
+    Invalidate();
+}
+
+void NotchWindow::ShowOutputMenu() {
+    const auto devs = OutputDevices();
+    if (devs.empty()) { ShowToast(L"No sound devices found", IconKind::Headphones, false, 1.8f); return; }
+    std::vector<MenuEntry> m;
+    for (size_t i = 0; i < devs.size(); ++i) m.push_back({(UINT)(1000 + i), devs[i].name, devs[i].isDefault, true, false});
+    const UINT id = RunMenu(m);
+    if (id < 1000 || id >= 1000 + devs.size()) return;
+    const OutDev& d = devs[id - 1000];
+    if (d.isDefault) return;
+    long hr = 0;
+    std::wstring nm = d.name;
+    if (nm.size() > 24) nm = nm.substr(0, 23) + L"\u2026";  // the toast is only so wide
+    if (SetDefaultOutput(d.id, &hr)) ShowToast(L"Sound: " + nm, IconKind::Headphones, false, 2.2f);
+    else {
+        wchar_t code[40];
+        swprintf_s(code, L"Could not switch (%08lX)", (unsigned long)hr);
+        ShowToast(code, IconKind::Headphones, true, 3.f);
+    }
+    RefreshCtrl(true);
+}
+
+void NotchWindow::SetSysVolAt(int x) {
+    float xl, yl;
+    ToPillLocal(x, 0, xl, yl);
+    const float x0 = kCtrlVolPad, x1 = sw_.x - kCtrlVolPad;
+    const float v = std::clamp((xl - x0) / std::max(1.f, x1 - x0), 0.f, 1.f);
+    if (ctrlVol_ >= 0.f && std::fabs(v - ctrlVol_) < 0.01f && v > 0.f && v < 1.f) return;
+    ctrlVol_ = v;
+    ctrlMuted_ = false;
+    SysVolumeSet(v);
+    Invalidate();
+}
+
+void NotchWindow::SetGameMode(bool on) {
+    if (on == gameMode_) return;
+    gameMode_ = on;
+    if (on) {  // the notch goes quiet, the PC stays awake, and (plugged in) Windows runs its Best performance mode
+        gamePrevDnd_ = userDnd_;
+        if (!userDnd_) SetDnd(0);
+        gamePrevAwake_ = awake_;
+        awake_ = true;
+        KeepAwake(true);
+        gameBoosted_ = false;
+        const int cur = PowerModeGet();
+        if (cfg_.gameBoost && cur >= 0 && BatteryStatus().onAc && cur != 3) {  // never on battery; it is a setting Windows already has, not a new plan
+            gamePrevMode_ = cur;
+            gameBoosted_ = PowerModeSet(3);
+        }
+        ShowToast(gameBoosted_ ? L"Game mode: notch silent, PC awake, best performance" : L"Game mode: notch silent, PC stays awake", IconKind::Gamepad, false, 2.6f);
+    } else {
+        if (!gamePrevDnd_) ClearDnd();
+        if (!gamePrevAwake_) { awake_ = false; KeepAwake(false); }
+        if (gameBoosted_) { PowerModeSet(gamePrevMode_); gameBoosted_ = false; }
+        ShowToast(L"Game mode off", IconKind::Gamepad, false, 1.6f);
+    }
+    RefreshCtrl(true);
+}
+
+void NotchWindow::CtrlTileAction(int i) {
+    switch (i) {
+        case 0:
+            if (ctrlMic_ < 0) { ShowToast(L"No microphone found", IconKind::Mic, false, 1.6f); return; }
+            MicToggleMute();
+            PollMic();
+            RefreshCtrl(true);
+            return;
+        case 1: SetGameMode(!gameMode_); return;
+        case 2:
+            awake_ = !awake_;
+            KeepAwake(awake_);
+            ShowToast(awake_ ? L"Screen stays awake" : L"Sleep as usual", IconKind::Cup, false, 1.6f);
+            Invalidate();
+            return;
+        case 3: RadioAsync(hwnd_, WM_RADIO, kRadioToggleWifi); return;  // the answer comes back as WM_RADIO
+        case 4: RadioAsync(hwnd_, WM_RADIO, kRadioToggleBt); return;
+        case 5: RadioAsync(hwnd_, WM_RADIO, kRadioToggleHotspot); return;  // mobile hotspot: share this PC's connection
+        case 6: RadioAsync(hwnd_, WM_RADIO, kRadioToggleAll); return;   // airplane mode: every radio off / back on
+        case 7: ShowOutputMenu(); return;
+        case 8: ShellExecuteW(nullptr, L"open", L"ms-settings:batterysaver", nullptr, nullptr, SW_SHOWNORMAL); Collapse(); return;
+        case 9: Collapse(); SendWinChord(true, 'L'); return;   // live captions (Win+Ctrl+L)
+        case 10: Collapse(); SendWinChord(false, 'K'); return; // cast to a screen (Win+K)
+        case 11:
+            ctrlPanel_ = !ctrlPanel_;
+            ctrlConfirm_ = -1;
+            RefreshCtrl(true);
+            return;
+        default:
+            if (i >= 200 && i < 203 && (size_t)(i - 200) < ctrlApps_.size()) {  // an app in the memory list: a second tap closes it
+                const int k = i - 200;
+                if (ctrlConfirm_ == k && NowSec() - ctrlConfirmT_ < 3.0) {
+                    CloseApp(ctrlApps_[(size_t)k].exe);
+                    ctrlConfirm_ = -1;
+                    ShowToast(L"Asked " + ctrlApps_[(size_t)k].name + L" to close", IconKind::Chip, false, 1.8f);
+                } else { ctrlConfirm_ = k; ctrlConfirmT_ = NowSec(); }
+                Invalidate();
+            }
+            return;
+    }
+}
+
+void NotchWindow::UpdateNotifHover(int x, int y) {
+    int part = 0;
+    const int row = NotifRowAt(x, y, &part);
+    if (row != notifHover_ || part != notifHoverPart_) {
+        notifHover_ = row;
+        notifHoverPart_ = part;
+        Invalidate();
+    }
+}
+
+void NotchWindow::RebuildNotifRows() {
+    nrows_.clear();
+    std::vector<std::wstring> order;  // apps, the one with the newest notification first
+    std::unordered_map<std::wstring, std::vector<size_t>> g;
+    for (size_t i = notifs_.size(); i-- > 0;) {
+        const std::wstring k = AppKey(notifs_[i].app);
+        auto it = g.find(k);
+        if (it == g.end()) { order.push_back(k); it = g.emplace(k, std::vector<size_t>{}).first; }
+        it->second.push_back(i);
+    }
+    for (const auto& k : order) {
+        const auto& v = g[k];
+        const bool open = v.size() > 1 && openGroups_.count(k) > 0;
+        nrows_.push_back(NRow{v[0], v.size() > 1 ? 1 : 0, (int)v.size(), open});
+        if (open) for (size_t j = 1; j < v.size(); ++j) nrows_.push_back(NRow{v[j], 2, 0, false});
+    }
+    notifScrollT_ = std::clamp(notifScrollT_, 0.f, NotifMaxScroll());
+    notifScroll_ = std::clamp(notifScroll_, 0.f, NotifMaxScroll());
+    notifHover_ = -1;
+    notifHoverPart_ = 0;
+}
+
+void NotchWindow::ToggleStack(size_t row) {
+    if (row >= nrows_.size()) return;
+    const std::wstring k = AppKey(notifs_[nrows_[row].ni].app);
+    if (!openGroups_.erase(k)) {
+        openGroups_.insert(k);
+        for (auto& n : notifs_) if (AppKey(n.app) == k) n.read = true;  // opening a stack reads it
+        unread_ = 0;
+        for (const auto& n : notifs_) unread_ += n.read ? 0 : 1;
+    }
+    RebuildNotifRows();
+    StartAnim();
+    Invalidate();
+}
+
+void NotchWindow::DismissNotif(size_t ni) {
+    if (ni >= notifs_.size()) return;
+    NotifListener::Dismiss(notifs_[ni].winId);
+    if (!notifs_[ni].read && unread_ > 0) --unread_;
+    notifs_.erase(notifs_.begin() + (long)ni);
+    notifHist_ = !notifs_.empty();
+    RebuildNotifRows();
+    SyncBanner();
+    StartAnim();
+    Invalidate();
+}
+
+void NotchWindow::DismissApp(const std::wstring& app) {
+    const std::wstring k = AppKey(app);
+    for (size_t i = notifs_.size(); i-- > 0;) {
+        if (AppKey(notifs_[i].app) != k) continue;
+        NotifListener::Dismiss(notifs_[i].winId);
+        if (!notifs_[i].read && unread_ > 0) --unread_;
+        notifs_.erase(notifs_.begin() + (long)i);
+    }
+    openGroups_.erase(k);
+    notifHist_ = !notifs_.empty();
+    RebuildNotifRows();
+    SyncBanner();
+    StartAnim();
+    Invalidate();
 }
 
 float NotchWindow::BannerAlpha() const {
@@ -2243,6 +4225,21 @@ float NotchWindow::BannerAlpha() const {
     if (t < kPreviewSec) return 1.f - (t - (kPreviewSec - 0.2f)) / 0.2f;
     return 0.f;
 }
+
+// 0 sender + message, 1 sender only, 2 hidden (logo only). A rule "app#preview=N" (right-click a notification) overrides the setting.
+int NotchWindow::PreviewModeFor(const std::wstring& app) const {
+    std::wstring key = app;
+    for (auto& c : key) c = (wchar_t)towlower(c);
+    key += L"#preview";
+    int mode = cfg_.notifPreview;
+    for (const auto& r : cfg_.notifRules) {
+        const size_t eq = r.rfind(L'=');
+        if (eq != std::wstring::npos && r.compare(0, eq, key) == 0) mode = std::clamp(_wtoi(r.c_str() + eq + 1), 0, 2);
+    }
+    return mode;
+}
+bool NotchWindow::BannerCard() const { return notifs_.empty() ? cfg_.notifPreview != 2 : PreviewModeFor(notifs_.back().app) != 2; }
+float NotchWindow::BannerCardH() const { return (notifs_.empty() ? cfg_.notifPreview : PreviewModeFor(notifs_.back().app)) == 0 ? 64.f : 48.f; }
 
 bool NotchWindow::BannerClickable() const { return BannerWanted() && NotifAge() > 0.08f; }
 
@@ -2259,12 +4256,12 @@ bool NotchWindow::ChipHit(int x, int y) const {
 }
 
 bool NotchWindow::BannerWanted() const {
-    return !expanded_ && !dormant_ && unread_ > 0 && !notifs_.empty() && !notifs_.back().read && !NotifDnd() && NotifAge() < kPreviewSec &&
+    return !expanded_ && !dormant_ && !tmAlert_ && unread_ > 0 && !notifs_.empty() && !notifs_.back().read && !NotifDnd() && NotifAge() < kPreviewSec &&
            guard_.mode != ContextMode::FullscreenVideo;
 }
 
 void NotchWindow::ArmHoverIfOver() {
-    if (expanded_ || dormant_ || (hoverArmed_ && NowSec() - hoverArmT_ <= 1.5f) || !cfg_.expandOnHover || !CursorOverPill()) return;
+    if (expanded_ || dormant_ || microNow_ || (hoverArmed_ && NowSec() - hoverArmT_ <= 1.5f) || !cfg_.expandOnHover || !CursorOverPill()) return;
     hoverArmed_ = true;
     hoverArmT_ = NowSec();
     SetTimer(hwnd_, IDT_HOVER_IN, (UINT)cfg_.hoverDelayMs, nullptr);
@@ -2299,7 +4296,7 @@ void NotchWindow::ShowToast(const std::wstring& text, IconKind icon, bool warn, 
 bool NotchWindow::ToastWanted() const {
     // A toast is feedback (copied, battery), not a notification: Do Not Disturb doesn't silence it. Only a notification
     // preview, fullscreen video and the dormant states keep it away.
-    return !expanded_ && !dormant_ && !toastText_.empty() && NowSec() - toastT0_ < toastDur_ && !BannerWanted() &&
+    return !expanded_ && !dormant_ && !tmAlert_ && !toastText_.empty() && NowSec() - toastT0_ < toastDur_ && !BannerWanted() &&
            guard_.mode != ContextMode::FullscreenVideo;
 }
 
@@ -2325,7 +4322,7 @@ void NotchWindow::CheckCopyToast(uint32_t before) {
     for (const auto& e : shelf_.Clips()) if (!newest || e.id > newest->id) newest = &e;
     if (newest) {
         if (newest->image) {
-            sub = L"Image " + std::to_wstring(newest->w) + L"\u00D7" + std::to_wstring(newest->h);
+            sub = L"Image \u00B7 " + std::to_wstring(newest->w) + L"\u00D7" + std::to_wstring(newest->h);
         } else {
             bool space = false;
             for (wchar_t ch : newest->text) {  // one tidy line
@@ -2371,6 +4368,7 @@ void NotchWindow::OnPower() {
     else { if (pct <= 10) batWarn10_ = true; if (pct <= 20) batWarn20_ = true; }
     batFullShown_ = ac && pct >= 100;
     batPct_ = pct;
+    Invalidate();  // the home view's battery chip
 }
 
 void NotchWindow::MarkNotifsRead() {
@@ -2382,8 +4380,11 @@ void NotchWindow::MarkNotifsRead() {
 void NotchWindow::ClearNotifs() {
     unread_ = 0;
     notifHist_ = false;
+    for (const auto& n : notifs_) NotifListener::Dismiss(n.winId);  // gone from Windows' centre too
     notifs_.clear();
+    openGroups_.clear();
     notifScroll_ = notifScrollT_ = 0.f;
+    RebuildNotifRows();
     StartAnim();
 }
 
@@ -2409,7 +4410,10 @@ void NotchWindow::OpenNotifList() {
     if (notifOpen_ || !expanded_) return;
     CloseClipPanel();
     notifOpen_ = true;
+    openGroups_.clear();
+    RebuildNotifRows();
     notifScroll_ = notifScrollT_ = 0.f;
+    notifHover_ = -1;
     ClearHover();
     Retarget();  // the compact home notch grows to full size for the list
     StartAnim();
@@ -2430,6 +4434,12 @@ bool NotchWindow::BellHit(int x, int y) const {
     return xl >= bx - 4.f && xl <= sw_.x - 8.f && yl >= 6.f && yl <= 34.f;
 }
 
+bool NotchWindow::SilentHit(int x, int y) const {
+    float xl, yl;
+    ToPillLocal(x, y, xl, yl);
+    return notifOpen_ && xl >= sw_.x - 100.f && xl <= sw_.x - 68.f && yl >= 6.f && yl <= 34.f;
+}
+
 bool NotchWindow::ClearHit(int x, int y) const {
     float xl, yl;
     ToPillLocal(x, y, xl, yl);
@@ -2437,7 +4447,7 @@ bool NotchWindow::ClearHit(int x, int y) const {
 }
 
 float NotchWindow::NotifMaxScroll() const {
-    return std::max(0.f, (float)notifs_.size() - 3.f);
+    return std::max(0.f, (float)nrows_.size() - (kNotifH - kNotifTop - 8.f) / kNotifRowH);
 }
 
 float NotchWindow::NotifAge() const {
@@ -2470,7 +4480,7 @@ float NotchWindow::BellSwing() const {
 
 bool NotchWindow::NotifBusy() const {
     return ClockBusy() || toastWide_ != ToastWanted() || (toastWide_ && NowSec() - toastT0_ < toastDur_ + 0.05f) || (unread_ > 0 && (NotifAge() < 0.5f || (NotifAge() > kPreviewSec - 0.3f && NotifAge() < kPreviewSec + 0.1f))) || bannerWide_ != BannerWanted() ||
-           std::fabs((ChipWanted() ? 1.f : 0.f) - chipA_) > 0.002f || std::fabs((notifOpen_ ? 1.f : 0.f) - notifOpenAnim_) > 0.002f || std::fabs((clipOpen_ ? 1.f : 0.f) - clipOpenAnim_) > 0.002f || std::fabs((volOpen_ ? 1.f : 0.f) - volAnim_) > 0.002f || std::fabs((lyricsOpen_ ? 1.f : 0.f) - lyrAnim_) > 0.002f || std::fabs(((MediaActive() && mi_.accent != 0) ? 1.f : 0.f) - accA_) > 0.003f || AccentBusy() || NowSec() - tmDoneT_ < 2.f || tmAlert_ || ((MusicIdle() || expanded_) && (NowSec() - trackT_ < 1.2f || NowSec() - artSwapT_ < 1.f)) || (lyricsOpen_ && std::fabs((float)lyrIdx_ - lyrScroll_) > 0.003f) || std::fabs(notifScrollT_ - notifScroll_) > 0.002f ||
+           std::fabs((ChipWanted() ? 1.f : 0.f) - chipA_) > 0.002f || std::fabs((notifOpen_ ? 1.f : 0.f) - notifOpenAnim_) > 0.002f || std::fabs(((ctrlPanel_ && expanded_) ? 1.f : 0.f) - ctrlPanelA_) > 0.002f || std::fabs((clipOpen_ ? 1.f : 0.f) - clipOpenAnim_) > 0.002f || std::fabs((volOpen_ ? 1.f : 0.f) - volAnim_) > 0.002f || std::fabs((lyricsOpen_ ? 1.f : 0.f) - lyrAnim_) > 0.002f || std::fabs(((MediaActive() && mi_.accent != 0) ? 1.f : 0.f) - accA_) > 0.003f || AccentBusy() || (volume_ >= 0.f && (std::fabs(volume_ - volShown_) > 0.004f || std::fabs((volume_ <= 0.01f ? 1.f : 0.f) - muteA_) > 0.01f)) || NowSec() - tmDoneT_ < 2.f || NowSec() - shelfPopT_ < 0.7f || std::fabs((float)tmMode_ - tmSegPos_) > 0.004f || std::fabs((launchOpen_ ? 1.f : 0.f) - launchA_) > 0.004f || std::fabs(launchSel_ - launchSelPos_) > 0.004f || std::fabs(LauncherScrollWant() - launchScrollPos_) > 0.004f || NowSec() - launchPopT_ < 0.5 || tmAlert_ || ((MusicIdle() || expanded_) && (NowSec() - trackT_ < 1.2f || NowSec() - artSwapT_ < 1.f || NowSec() - lyrChangeT_ < 1.f)) || (lyricsOpen_ && std::fabs((float)lyrIdx_ - lyrScroll_) > 0.003f) || std::fabs(notifScrollT_ - notifScroll_) > 0.002f ||
            std::fabs(GlowTarget() - glow_) >= 0.002f || (unread_ > 0 && NotifAge() <= 3.5f);
 }
 
@@ -2544,6 +4554,9 @@ bool NotchWindow::StepNotif(float dt) {
         const float to = notifOpen_ ? 1.f : 0.f;
         notifOpenAnim_ += (to - notifOpenAnim_) * (1.f - std::exp(-dt / 0.07f));
         if (std::fabs(to - notifOpenAnim_) < 0.002f) notifOpenAnim_ = to;
+        const float cp = (ctrlPanel_ && expanded_) ? 1.f : 0.f;  // the "using memory" list over the tiles
+        ctrlPanelA_ += (cp - ctrlPanelA_) * (1.f - std::exp(-dt / 0.08f));
+        if (std::fabs(cp - ctrlPanelA_) < 0.002f) ctrlPanelA_ = cp;
         {   // album colour: slide to the new track's colour, fade out when there is none
             const bool has = MediaActive() && mi_.accent != 0;
             const float tr = has ? (float)((mi_.accent >> 16) & 255) / 255.f : accCur_[0];
@@ -2555,6 +4568,30 @@ bool NotchWindow::StepNotif(float dt) {
             const float ta = has ? 1.f : 0.f;
             accA_ += (ta - accA_) * (1.f - std::exp(-dt / 0.3f));
             if (std::fabs(ta - accA_) < 0.003f) accA_ = ta;
+        }
+        if (volume_ >= 0.f) {  // slider fill and mute icon glide
+            if (volShown_ < 0.f) volShown_ = volume_;
+            volShown_ += (volume_ - volShown_) * (1.f - std::exp(-dt / 0.09f));
+            if (std::fabs(volume_ - volShown_) < 0.004f) volShown_ = volume_;
+            const float mt = volume_ <= 0.01f ? 1.f : 0.f;
+            muteA_ += (mt - muteA_) * (1.f - std::exp(-dt / 0.08f));
+            if (std::fabs(mt - muteA_) < 0.01f) muteA_ = mt;
+        }
+        {   // the clock slide's mode switch: the highlight glides to the chosen mode
+            const float tp = (float)tmMode_;
+            tmSegPos_ += (tp - tmSegPos_) * (1.f - std::exp(-dt / 0.07f));
+            if (std::fabs(tp - tmSegPos_) < 0.004f) tmSegPos_ = tp;
+        }
+        {   // the launcher: the cover fades in/out, the highlight and the list glide
+            const float lt2 = launchOpen_ ? 1.f : 0.f;
+            launchA_ += (lt2 - launchA_) * (1.f - std::exp(-dt / (launchOpen_ ? 0.075f : 0.06f)));
+            if (std::fabs(lt2 - launchA_) < 0.004f) launchA_ = lt2;
+            launchSelPos_ += (launchSel_ - launchSelPos_) * (1.f - std::exp(-dt / 0.055f));
+            if (std::fabs(launchSel_ - launchSelPos_) < 0.004f) launchSelPos_ = launchSel_;
+            const float want = LauncherScrollWant();
+            launchScrollPos_ += (want - launchScrollPos_) * (1.f - std::exp(-dt / 0.07f));
+            if (std::fabs(want - launchScrollPos_) < 0.004f) launchScrollPos_ = want;
+            if (!launchOpen_ && launchA_ <= 0.f && !launchRows_.empty()) { launchRows_.clear(); launchItems_.clear(); }
         }
         const float lt = lyricsOpen_ ? 1.f : 0.f;
         lyrAnim_ += (lt - lyrAnim_) * (1.f - std::exp(-dt / 0.09f));
@@ -2671,10 +4708,29 @@ Scene NotchWindow::BuildScene() const {
     s.slideTitles = &slideTitles_;
     s.slideIds = &slideIds_;
     s.shelfCount = (int)shelf_.Items().size();
+    s.micro = microNow_ && sh_.x < 14.f;  // (stays a plain pill until it has grown back out of the sliver)
+    s.launchA = launchA_;
+    if (launchA_ > 0.002f) {
+        s.launchRows = &launchRows_;
+        s.launchText = &editText_;
+        s.launchCaret = editCaret_;
+        s.launchSel = launchSelPos_;
+        s.launchScroll = launchScrollPos_;
+        s.launchEmpty = LauncherEmptyView();
+        s.launchConfirm = launchConfirm_;
+        s.launchAge = (float)(NowSec() - launchT0_);
+        s.launchPop = (float)(NowSec() - launchPopT_);
+    }
+    s.batPct = batInit_ ? batPct_ : -1;
+    s.batAc = batAc_;
+    if (s.shelfCount > shelfSeen_) shelfPopT_ = NowSec();
+    shelfSeen_ = s.shelfCount;
+    s.shelfPop = NowSec() - shelfPopT_;
     s.dragHot = dragActive_;
     s.mic = mic_;
     s.timerText = &timerText_;
     s.media = MediaActive() ? &mi_ : nullptr;
+    s.srcs = &msrc_;
     s.mediaPosMs = MediaPosMs();
     s.mediaVolA = volAnim_;
     s.lyricsOn = lyricsOn_ && lyrState_ == LyricsState::Ready;
@@ -2690,9 +4746,12 @@ Scene NotchWindow::BuildScene() const {
         s.tmActive = tmStarted_ || tmRunning_;
         s.tmAlert = tmAlert_ ? (float)((int64_t)GetTickCount64() - tmDoneTick_) / 1000.f : -1.f;
         s.tmMode = tmMode_;
+        s.tmSegPos = tmSegPos_;
+        s.focusPhase = focusPhase_;
+        s.focusRound = focusRound_;
         s.tmRunning = tmRunning_;
         s.tmStarted = tmStarted_;
-        s.tmFrac = tmTotalMs_ > 0 ? std::clamp((float)TmValueMs() / (float)tmTotalMs_, 0.f, 1.f) : 0.f;
+        s.tmFrac = tmMode_ == 1 ? (float)(TmValueMs() % 60000) / 60000.f : (tmTotalMs_ > 0 ? std::clamp((float)TmValueMs() / (float)tmTotalMs_, 0.f, 1.f) : 0.f);
         s.tmPreset = -1;
         for (int i = 0; i < 4; ++i) if (tmTotalMs_ == (int64_t)kTmPresets[i] * 60000) s.tmPreset = i;
         s.tmDone = std::exp(-(NowSec() - tmDoneT_) / 0.9f);
@@ -2710,8 +4769,10 @@ Scene NotchWindow::BuildScene() const {
     s.lyrState = lyrState_;
     s.lyrA = lyrAnim_;
     s.lyrScroll = lyrScroll_;
-    s.mediaVol = volume_;
+    s.mediaVol = volShown_ >= 0.f ? volShown_ : volume_;
+    s.muteA = muteA_;
     s.musicIdle = MusicIdle();
+    s.mediaOn = MediaActive();
     s.vinylDeg = vinylAngle_;  // 200 deg/s = 33 1/3 rpm at full speed
     s.playA = playA_;
     s.level = level_;
@@ -2738,10 +4799,32 @@ Scene NotchWindow::BuildScene() const {
     s.toastWarn = toastWarn_;
     s.notifOpen = notifOpenAnim_;
     s.notifs = &notifs_;
+    s.nrows = &nrows_;
+    s.sysVol = ctrlVol_;
+    s.sysMuted = ctrlMuted_;
+    s.micMuted = ctrlMic_;
+    s.ctrlOn = (ctrlMic_ == 1 ? 1u : 0u) | (gameMode_ ? 2u : 0u) | (awake_ ? 4u : 0u) | (radioWifi_ == 1 ? 8u : 0u) | (radioBt_ == 1 ? 16u : 0u) |
+               (radioHot_ == 1 ? 32u : 0u) | (radioAir_ == 1 ? 64u : 0u) | (ctrlPanel_ ? 2048u : 0u);
+    s.hotspot = radioHot_ == -1 ? -1 : 0;
+    s.brightness = ctrlBright_;
+    s.battPct = batt_.present ? batt_.pct : -1;
+    s.battCharging = batt_.present && batt_.charging;
+    s.powerMode = powerMode_;
+    s.cpuPct = cpuPct_;
+    s.ramPct = ramPct_;
+    s.ctrlPanelA = ctrlPanelA_;
+    s.ctrlApps = &ctrlApps_;
+    s.ctrlConfirm = ctrlConfirm_;
+    s.ctrlHover = ctrlHover_;
+    s.notifHover = notifHover_;
+    s.notifHoverPart = notifHoverPart_;
+    s.nowTime = (long long)time(nullptr);
     s.notifScroll = notifScroll_;
-    s.logoA = expanded_ ? chipA_ : BannerAlpha();
+    s.logoA = (expanded_ ? chipA_ : BannerAlpha()) * (1.f - std::clamp(launchA_ * 1.6f, 0.f, 1.f));  // no notification chip over the launcher
     s.logoShrink = expanded_ ? 1.f - chipA_ : 0.f;
     s.logo = (s.logoA > 0.f && !notifs_.empty()) ? &notifs_.back() : nullptr;
+    s.bannerMode = notifs_.empty() ? cfg_.notifPreview : PreviewModeFor(notifs_.back().app);
+    s.bannerP = (!expanded_ && BannerCard()) ? std::clamp((sh_.x - kIdleH) / (BannerCardH() - kIdleH), 0.f, 1.f) : 0.f;
 
     DockScene& d = s.dock;
     d.dragCount = dragCount_;
@@ -2766,6 +4849,12 @@ Scene NotchWindow::BuildScene() const {
         swprintf_s(b, L"%.0f fps \u00B7 wheel %d %s %s src %d \u00B7 %hs %hs", fps_, dbgDelta_, dbgHoriz_ ? L"H" : L"V", dbgPad_ ? L"pad" : L"notch", dbgSrc_, __DATE__, __TIME__);
         dbgText_ = b;
         dbgText_ += L" \u00B7 " + media_.Debug() + (MediaActive() ? L" ON" : L" off");
+        dbgText_ += std::wstring(L" \u00B7 owner: ") + OwnerName();
+        if (launchOpen_) {
+            wchar_t lb[96];
+            swprintf_s(lb, L" \u00B7 search %.1f ms, %zu names", launchMs_, fileSearch_.IndexCount());
+            dbgText_ += lb;
+        }
     }
     s.debugText = showFps_ ? &dbgText_ : nullptr;
     d.view = sview_.x;
@@ -2802,15 +4891,18 @@ Scene NotchWindow::BuildScene() const {
 // to windows of the *same thread*, so without a region the invisible 440x190 window would eat
 // clicks meant for other apps (e.g. browser tabs left and right of the pill).
 void NotchWindow::UpdateRegion() {
-    if (!hwnd_) return;
+    if (!hwnd_ || passThru_) return;  // (while a click is being handed through, the empty hole stays)
     const float s = dpi_ / 96.f;
     const int winW = (int)std::lround(kWinW * s);
     const int w = std::min(winW, (int)std::lround(sw_.x * s));
     const int h = (int)std::lround(sh_.x * s);
     const int left = (winW - w) / 2;
     // +1 px of slack on the sides/bottom so DIP->pixel rounding never shaves the pill's border
-    const RECT r{std::max(0, left - 1), 0, std::min(winW, left + w + 1), h + 1};
-    if (r.left == rgn_.left && r.right == rgn_.right && r.bottom == rgn_.bottom) return;
+    // while the launcher is up the window reaches a little past the pill on the sides and below, so its underglow can spill out
+    const int gm = launchA_ > 0.004f ? (int)std::lround(30.f * s) : 0, gb = launchA_ > 0.004f ? (int)std::lround(46.f * s) : 0;
+    const int winH = (int)std::lround(kWinH * s);
+    const RECT r{std::max(0, left - 1 - gm), 0, std::min(winW, left + w + 1 + gm), std::min(winH, h + 1 + gb)};
+    if (r.left == rgn_.left && r.right == rgn_.right && r.bottom == rgn_.bottom) return;  // (also covers the glow margin: it is part of r)
     rgn_ = r;
     if (HRGN hr = CreateRectRgn(r.left, r.top, r.right, r.bottom))
         SetWindowRgn(hwnd_, hr, FALSE);  // the system owns the region from here on
@@ -2821,6 +4913,7 @@ void NotchWindow::RenderNow() {
     UpdateRegion();
     if (!rend_.Valid() && !rend_.Init(hwnd_, dpi_)) return;
     rend_.SetOpacity(sop_.x);
+    if (expanded_ && slideIndex_ >= 0 && slideIndex_ < (int)slideIds_.size() && slideIds_[slideIndex_] == L"controls") RefreshCtrl(false);  // (the slide is on screen or sliding in)
     const Scene s = BuildScene();
     if (!rend_.Render(s)) {  // device lost: rebuild once and retry
         if (rend_.Init(hwnd_, dpi_)) {
@@ -2866,6 +4959,8 @@ LRESULT NotchWindow::Handle(UINT m, WPARAM w, LPARAM l) {
                     ShowToast(lyricsOn_ ? L"Lyrics on" : L"Lyrics off", IconKind::Lyrics, false, 1.4f);
                 }
             }
+            else if (w == kHotkeyLauncher) { if (launchOpen_) CloseLauncher(false); else OpenLauncher(); }
+            else if (w == kHotkeyMic) { MicToggleMute(); PollMic(); }
             else if (w == kHotkeyHide) SetUserHidden(!userHidden_);  // works while hidden too: the hotkey is registered either way
             return 0;
         case WM_MOUSEACTIVATE:
@@ -2878,6 +4973,11 @@ LRESULT NotchWindow::Handle(UINT m, WPARAM w, LPARAM l) {
             return 0;
         case WM_MOUSELEAVE:
             tracking_ = false;
+            if (microNow_ || microGrown_ || microDwell_) {  // off the sliver: back to thin
+                KillTimer(hwnd_, IDT_MICRO);
+                microDwell_ = false;
+                if (microGrown_) { microGrown_ = false; Retarget(); }
+            }
             if (hoverArmed_) {
                 KillTimer(hwnd_, IDT_HOVER_IN);
                 hoverArmed_ = false;
@@ -2885,7 +4985,32 @@ LRESULT NotchWindow::Handle(UINT m, WPARAM w, LPARAM l) {
             if (ClearHover()) Invalidate();
             if (expanded_ && !pressing_ && !dragActive_ && pressTile_ < 0) ArmCollapse();
             return 0;
+        case WM_SYSCOMMAND:
+            if ((w & 0xFFF0) == SC_CLOSE) {  // Alt+F4 on the notch: close the open notch, never quit (Quit is in the tray / right-click menu)
+                if (launchOpen_ || editMode_ == 4) CloseLauncher(true);
+                else if (expanded_) Collapse();
+                return 0;
+            }
+            return DefWindowProcW(hwnd_, m, w, l);
+        case WM_CLOSE:
+            return 0;
         case WM_LBUTTONDOWN:
+        case WM_RBUTTONDOWN:
+        case WM_MBUTTONDOWN:
+            // In a browser (or video) the idle notch is meant to be see-through. If Windows still delivered a click to us, hand
+            // it to whatever is underneath: open a click-through hole, replay the press, close the hole once the button is up.
+            if (clickThrough_ && !expanded_) {
+                HRGN hole = CreateRectRgn(0, 0, 0, 0);
+                SetWindowRgn(hwnd_, hole, FALSE);  // the system owns the region now
+                INPUT in{};
+                in.type = INPUT_MOUSE;
+                in.mi.dwFlags = m == WM_LBUTTONDOWN ? MOUSEEVENTF_LEFTDOWN : m == WM_RBUTTONDOWN ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_MIDDLEDOWN;
+                SendInput(1, &in, sizeof(INPUT));
+                passThru_ = true;
+                SetTimer(hwnd_, IDT_PASSTHRU, 40, nullptr);
+                return 0;
+            }
+            if (m != WM_LBUTTONDOWN) return DefWindowProcW(hwnd_, m, w, l);
             OnLButtonDown(GET_X_LPARAM(l), GET_Y_LPARAM(l));
             return 0;
         case WM_LBUTTONDBLCLK:
@@ -2896,6 +5021,7 @@ LRESULT NotchWindow::Handle(UINT m, WPARAM w, LPARAM l) {
             return 0;
         case WM_CAPTURECHANGED:
             pressTile_ = -1;
+            pressLn_ = -1;
             marquee_ = false;
             if (pressing_) {
                 pressing_ = false;
@@ -2905,6 +5031,19 @@ LRESULT NotchWindow::Handle(UINT m, WPARAM w, LPARAM l) {
             }
             return 0;
         case WM_RBUTTONUP:
+            if (expanded_ && notifOpen_ && !editMode_) {  // a row in the notification list: per-app rules
+                const int row = NotifRowAt(GET_X_LPARAM(l), GET_Y_LPARAM(l));
+                if (row >= 0) { ShowNotifMenu((int)nrows_[(size_t)row].ni); return 0; }
+            }
+            if (!expanded_ && !notifs_.empty() && ChipHit(GET_X_LPARAM(l), GET_Y_LPARAM(l))) {  // the banner card: the same menu
+                ShowNotifMenu((int)notifs_.size() - 1);
+                return 0;
+            }
+            if (editMode_ == 4) {  // the launcher: a menu for the row under the cursor
+                const int hit = LauncherHit(GET_X_LPARAM(l), GET_Y_LPARAM(l));
+                if (hit >= 0) LauncherRowMenu(hit);
+                return 0;
+            }
             if (!editMode_) {
                 const DockHit h = expanded_ && !notifOpen_ ? HitDock(GET_X_LPARAM(l), GET_Y_LPARAM(l)) : DockHit{};
                 if (h.clip >= 0) ShowClipMenu(h.clip);
@@ -2970,6 +5109,45 @@ LRESULT NotchWindow::Handle(UINT m, WPARAM w, LPARAM l) {
                 case IDT_TIMER:
                     TmTick();
                     break;
+                case IDT_PASTE: {
+                    KillTimer(hwnd_, IDT_PASTE);
+                    if (!pastePending_) break;
+                    pastePending_ = false;
+                    INPUT in[4]{};
+                    in[0].type = in[1].type = in[2].type = in[3].type = INPUT_KEYBOARD;
+                    in[0].ki.wVk = VK_CONTROL;
+                    in[1].ki.wVk = 'V';
+                    in[2].ki.wVk = 'V';
+                    in[2].ki.dwFlags = KEYEVENTF_KEYUP;
+                    in[3].ki.wVk = VK_CONTROL;
+                    in[3].ki.dwFlags = KEYEVENTF_KEYUP;
+                    SendInput(4, in, sizeof(INPUT));
+                    break;
+                }
+                case IDT_PLHOLD:
+                    FlushHeldPL();
+                    break;
+                case IDT_CTRL:
+                    if (!(expanded_ && slideIndex_ >= 0 && slideIndex_ < (int)slideIds_.size() && slideIds_[slideIndex_] == L"controls")) {
+                        KillTimer(hwnd_, IDT_CTRL);  // left the slide: stop looking
+                        ctrlTimer_ = false;
+                        ctrlPanel_ = false;
+                        ctrlConfirm_ = -1;
+                        StartAnim();
+                    } else RefreshCtrl(true);
+                    break;
+                case IDT_NOTIFRESTART:
+                    KillTimer(hwnd_, IDT_NOTIFRESTART);
+                    if (cfg_.notifListen) {
+                        const auto st = notifListener_.GetState();
+                        if (st == NotifListener::State::On || st == NotifListener::State::Failed) notifListener_.Restart();
+                    }
+                    break;
+                case IDT_LAUNCHCONF:
+                    KillTimer(hwnd_, IDT_LAUNCHCONF);
+                    launchConfirm_ = -1;
+                    Invalidate();
+                    break;
                 case IDT_VINYL: {
                     if (!MusicIdle()) { UpdateVinylTimer(); break; }
                     {   // the record spins up when playing and winds down on pause; the bars and glow fade with it
@@ -2990,7 +5168,7 @@ LRESULT NotchWindow::Handle(UINT m, WPARAM w, LPARAM l) {
                 }
                 case IDT_MEDIASTALE:
                     KillTimer(hwnd_, IDT_MEDIASTALE);
-                    if (mi_.active && !mi_.playing) { mediaStale_ = true; lyricsOpen_ = false; Retarget(); Invalidate(); StartAnim(); }
+                    if (mi_.active && !AnyPlaying()) { mediaStale_ = true; lyricsOpen_ = false; Retarget(); Invalidate(); StartAnim(); }
                     break;
                 case IDT_MEDIA:
                     UpdateLyricsIdx();
@@ -3011,9 +5189,26 @@ LRESULT NotchWindow::Handle(UINT m, WPARAM w, LPARAM l) {
                     KillTimer(hwnd_, IDT_CHIP);
                     StartAnim();
                     break;
+                case IDT_MICRO:
+                    KillTimer(hwnd_, IDT_MICRO);
+                    microDwell_ = false;
+                    if (microNow_ && !expanded_ && CursorOverPill()) {
+                        if (cfg_.expandOnHover) Expand();
+                        else { microGrown_ = true; Retarget(); }  // swells a little: the next click opens it
+                    }
+                    break;
+                case IDT_PASSTHRU:
+                    if (!((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON) | GetAsyncKeyState(VK_MBUTTON)) & 0x8000)) {
+                        KillTimer(hwnd_, IDT_PASSTHRU);
+                        passThru_ = false;
+                        rgn_ = RECT{-1, -1, -1, -1};  // the pill-shaped region goes back on (never "no region": that is the whole invisible window)
+                        UpdateRegion();
+                        Invalidate();
+                    }
+                    break;
                 case IDT_HOVER_OUT:
                     KillTimer(hwnd_, IDT_HOVER_OUT);
-                    if (expanded_ && !dragActive_ && !pressing_ && !editMode_ && !draggingOut_ && pressTile_ < 0) Collapse();
+                    if (expanded_ && !dragActive_ && !pressing_ && !editMode_ && !draggingOut_ && !menuOpen_ && pressTile_ < 0) Collapse();
                     break;
                 case IDT_HINT:
                     KillTimer(hwnd_, IDT_HINT);
@@ -3032,6 +5227,154 @@ LRESULT NotchWindow::Handle(UINT m, WPARAM w, LPARAM l) {
         case WM_MEDIA:
             OnMediaChanged();
             return 0;
+        case WM_FILEHITS: {
+            std::wstring forQ;
+            std::vector<FileHit> hits;
+            if (fileSearch_.Take(forQ, hits)) { fileHits_ = std::move(hits); fileHitsFor_ = forQ; }
+            if (launchOpen_) LauncherQuery(false);
+            return 0;
+        }
+        case WM_QUIT_APP: PostQuitMessage(0); return 0;
+        case WM_CURRENCY: {
+            std::unique_ptr<std::wstring> msg((std::wstring*)l);
+            if (w == 1 && msg) {
+                shelf_.SetClipboardText(*msg);
+                ShowToast(*msg + L"   (copied)", IconKind::Clock, false, 4.f);
+            } else
+                ShowToast(msg ? *msg : std::wstring(L"Could not get the rate"), IconKind::Clock, true, 3.5f);
+            return 0;
+        }
+        case WM_CONVERT: {
+            std::unique_ptr<std::wstring> msg((std::wstring*)l);
+            if ((w & 1) && msg) {
+                const size_t sl = msg->find_last_of(L'\\');
+                const std::wstring nm = sl == std::wstring::npos ? *msg : msg->substr(sl + 1);
+                if (w & 2) {  // converted from the shelf: the result joins the shelf
+                    shelf_.Add({*msg});
+                    ShowToast(L"Added " + nm + L" to the shelf", IconKind::Tray, false, 3.f);
+                    Invalidate();
+                } else {
+                    ShowToast(L"Saved " + nm, IconKind::Tray, false, 3.f);
+                    ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"/select,\"" + *msg + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+                }
+            } else
+                ShowToast(L"Could not convert: " + (msg ? *msg : std::wstring(L"unknown error")), IconKind::Tray, true, 4.f);
+            return 0;
+        }
+        case WM_BRIGHT: {
+            const int v = (int)w - 1;
+            if (v >= 0) {
+                if (!ctrlBrDrag_) ctrlBright_ = (float)v / 100.f;
+            } else {
+                ctrlBright_ = -1.f;
+                brightNone_ = true;  // a desktop or an external screen: the strip shows CPU / RAM instead, and we stop asking
+            }
+            Invalidate();
+            return 0;
+        }
+        case WM_RADIO: {
+            const int kind = (int)(w & 0xF);
+            const bool switched = (w & 0x10) != 0;
+            const int st = (int)l;
+            radioBusy_ = false;
+            if (kind == 2) {
+                radioAir_ = st;
+                if (switched) {
+                    if (st == 1 || st == 0) ShowToast(st == 1 ? L"Airplane mode on" : L"Airplane mode off", IconKind::Airplane, false, 1.6f);
+                    else { ShellExecuteW(nullptr, L"open", L"ms-settings:network-airplanemode", nullptr, nullptr, SW_SHOWNORMAL); Collapse(); }
+                }
+                StartAnim();
+                Invalidate();
+                return 0;
+            }
+            if (kind == 3) {
+                radioHot_ = st;
+                if (switched) {
+                    if (st == 1 || st == 0) ShowToast(st == 1 ? L"Mobile hotspot on" : L"Mobile hotspot off", IconKind::Hotspot, false, 1.8f);
+                    else { ShellExecuteW(nullptr, L"open", L"ms-settings:network-mobilehotspot", nullptr, nullptr, SW_SHOWNORMAL); Collapse(); }
+                }
+                StartAnim();
+                Invalidate();
+                return 0;
+            }
+            (kind == 0 ? radioWifi_ : radioBt_) = st;
+            const wchar_t* nm = kind == 0 ? L"Wi-Fi" : L"Bluetooth";
+            if (switched) {
+                if (st == 0 || st == 1) ShowToast(std::wstring(nm) + (st == 1 ? L" on" : L" off"), kind == 0 ? IconKind::Wifi : IconKind::Bluetooth, false, 1.6f);
+                else {  // this PC will not let us: the Windows page does it
+                    ShellExecuteW(nullptr, L"open", kind == 0 ? L"ms-settings:network-wifi" : L"ms-settings:bluetooth", nullptr, nullptr, SW_SHOWNORMAL);
+                    Collapse();
+                }
+            }
+            StartAnim();
+            Invalidate();
+            return 0;
+        }
+        case WM_RELOAD_CONFIG: {
+            Config n;
+            if (n.Load()) {
+                cfg_.notifPreview = n.notifPreview;
+                cfg_.expandOnHover = n.expandOnHover;
+                cfg_.hoverDelayMs = n.hoverDelayMs;
+                if (!cfg_.expandOnHover && hoverArmed_) { KillTimer(hwnd_, IDT_HOVER_IN); hoverArmed_ = false; }
+                cfg_.phoneLinkQuiet = n.phoneLinkQuiet;
+                cfg_.mediaStaleMin = n.mediaStaleMin;
+                cfg_.notifRules = n.notifRules;
+                cfg_.gameBoost = n.gameBoost;
+                cfg_.clock24h = n.clock24h;
+                cfg_.idleClock = n.idleClock;
+                cfg_.launcherPins = n.launcherPins;
+                if (n.launcherHotkey != cfg_.launcherHotkey || n.micMuteHotkey != cfg_.micMuteHotkey || n.hideHotkey != cfg_.hideHotkey ||
+                    n.lyricsHotkey != cfg_.lyricsHotkey || n.clipboardHotkey != cfg_.clipboardHotkey) {
+                    cfg_.launcherHotkey = n.launcherHotkey; cfg_.micMuteHotkey = n.micMuteHotkey; cfg_.hideHotkey = n.hideHotkey;
+                    cfg_.lyricsHotkey = n.lyricsHotkey; cfg_.clipboardHotkey = n.clipboardHotkey;
+                    ApplyHotkey();
+                }
+                if (n.slides.size() == cfg_.slides.size()) {  // slide order / on-off from the settings app
+                    bool same = true;
+                    for (size_t i = 0; i < n.slides.size(); ++i)
+                        if (n.slides[i].id != cfg_.slides[i].id || n.slides[i].enabled != cfg_.slides[i].enabled) same = false;
+                    if (!same) { cfg_.slides = n.slides; RebuildSlides(); }
+                }
+                cfg_.searchFolders = n.searchFolders;
+                fileSearch_.SetFolders(cfg_.EffectiveSearchFolders());
+                if (n.notifListen != cfg_.notifListen) {
+                    cfg_.notifListen = n.notifListen;
+                    if (cfg_.notifListen) notifListener_.Start(hwnd_, WM_NOTIF);
+                    else notifListener_.Stop();
+                }
+                Retarget();
+                Invalidate();
+            }
+            return 0;
+        }
+        case WM_ICONREADY: {
+            std::unique_ptr<IconDone> d(reinterpret_cast<IconDone*>(l));
+            if (!d) return 0;
+            AppIconRef r{0, nullptr};
+            if (d->ok) {
+                r.key = nextIconKey_++;
+                r.px = std::make_shared<const std::vector<uint32_t>>(std::move(d->px));
+            }
+            appIcons_[d->target] = r;
+            bool any = false;
+            for (size_t i = 0; i < launchRows_.size() && i < launchItems_.size(); ++i)
+                if ((launchItems_[i].kind == LKind::App ? launchItems_[i].target : launchItems_[i].kind == LKind::File ? L"T|" + launchItems_[i].target : std::wstring()) == d->target &&
+                    !launchRows_[i].icon.iconKey) {
+                    launchRows_[i].icon.target = d->target;
+                    launchRows_[i].icon.iconKey = r.key;
+                    launchRows_[i].icon.icon = r.px;
+                    any = true;
+                }
+            if (any && launchA_ > 0.004f) Invalidate();
+            return 0;
+        }
+        case WM_LAUNCHIDX:
+            if (launchOpen_) LauncherQuery(false);
+            return 0;
+        case WM_NOTIF:
+            OnListenedNotif(std::unique_ptr<NotifMsg>(reinterpret_cast<NotifMsg*>(l)));
+            return 0;
         case WM_LYRICS: {
             std::unique_ptr<LyricsResult> r(reinterpret_cast<LyricsResult*>(l));
             if (r && r->gen == lyrGen_) {  // a stale answer for a track we've moved on from is dropped
@@ -3047,6 +5390,7 @@ LRESULT NotchWindow::Handle(UINT m, WPARAM w, LPARAM l) {
         }
         case WM_POWERBROADCAST:
             if (w == PBT_APMPOWERSTATUSCHANGE || w == PBT_APMRESUMEAUTOMATIC) OnPower();
+            if (w == PBT_APMRESUMEAUTOMATIC && cfg_.notifListen) SetTimer(hwnd_, IDT_NOTIFRESTART, 6000, nullptr);  // the notification subscription can go stale in sleep
             return TRUE;
         case WM_TIMECHANGE:  // clock set, time zone, wake from sleep: show the right time and re-aim the timer
             UpdateClock(false);

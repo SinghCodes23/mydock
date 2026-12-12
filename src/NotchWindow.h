@@ -2,11 +2,15 @@
 #include <windows.h>
 
 #include <cmath>
+#include <functional>
 #include <string>
 #include <unordered_set>
 #include <vector>
 
 #include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
 #include <memory>
 #include <thread>
 #include <unordered_map>
@@ -18,7 +22,11 @@
 #include "Icons.h"
 #include "Lyrics.h"
 #include "MediaSession.h"
+#include "FileSearch.h"
+#include "Launcher.h"
+#include "NotifListener.h"
 #include "NotchRender.h"
+#include "SysControl.h"
 #include "Types.h"
 
 namespace mydock {
@@ -27,6 +35,7 @@ namespace mydock {
 // the target so the render loop can stop completely.
 struct Spring {
     float x = 0, v = 0, t = 0;
+    float eps = 0.05f, epsV = 0.5f;  // settle thresholds (position / speed) in the spring's own units
     float k = 420.f;   // stiffness
     float z = 0.78f;   // damping ratio (<1 = slight overshoot)
 
@@ -51,7 +60,13 @@ public:
     // Hooks for later phases (idle-state decorations).
     void SetMic(MicState m);
     // timer / stopwatch (the "clock" slide)
-    int tmMode_ = 0;                 // 0 timer, 1 stopwatch
+    int tmMode_ = 0;                 // 0 timer, 1 stopwatch, 2 focus (pomodoro)
+    int focusPhase_ = 0, focusRound_ = 1;   // 0 focus, 1 break, 2 long break; round 1..4
+    int64_t tmSavedTimerMs_ = 10 * 60000;   // the plain timer's length, kept while Focus borrows the countdown
+    float tmSegPos_ = 0.f;           // eased highlight position of the mode switch
+    void FocusAdvance(bool run);
+    int64_t FocusLenMs(int phase) const;
+    void SetTmMode(int mode);
     bool tmRunning_ = false, tmStarted_ = false;
     int64_t tmTotalMs_ = 10 * 60000, tmRemainMs_ = 10 * 60000, tmEndTick_ = 0, tmBaseMs_ = 0, tmStartTick_ = 0;
     float tmDoneT_ = -10.f;
@@ -140,6 +155,9 @@ private:
     void Retarget();
     float TargetOpacity() const;
     void UpdateClickThrough();
+    void BeginPassThrough(POINT screenPt);  // from the mouse hook: a press over the see-through notch goes to the window underneath
+    static LRESULT CALLBACK MouseHook(int code, WPARAM w, LPARAM l);
+    HHOOK mouseHook_ = nullptr;
     void UpdateStrip();
     void EnterDormant();
     void ExitDormant();
@@ -172,6 +190,18 @@ private:
     };
     UINT RunMenu(const std::vector<MenuEntry>& entries);  // black owner-drawn popup at the cursor; 0 = dismissed
     void ShowContextMenu();
+    void SetupNotifications();
+    bool LauncherAddToShelf(int idx);
+    void LauncherRowMenu(int idx);
+    std::vector<std::pair<int, std::wstring>> LauncherActions(int idx) const;
+    void LauncherActHint();
+    void LauncherAction(int idx, int id);
+    int launchAct_ = 0;                   // Tab: 0 = the default action, else 1.. = an action of the row
+    bool launchClipMode_ = false;         // the query starts with '>': your copy history
+    bool launchCopyOnly_ = false, launchPasteNext_ = false, pastePending_ = false;
+    void LauncherLearn(const std::wstring& typed, const std::wstring& target);
+    int LauncherLearnBoost(const std::wstring& typed, const std::wstring& target) const;
+    void ShowNotifMenu(int idx);
     void ShowClipMenu(int clipIdx);
     void ShowTileMenu(int tileIdx);
 
@@ -180,14 +210,37 @@ private:
     void MarkNotifsRead();
     void ClearNotifs();
     float NotifAge() const;     // seconds since the last arrival
-    bool NotifDnd() const { return userDnd_ || guard_.dnd; }
+    bool FocusQuiet() const { return tmMode_ == 2 && tmRunning_ && focusPhase_ == 0; }  // a running focus block silences banners
+    bool NotifDnd() const { return userDnd_ || guard_.dnd || FocusQuiet(); }
     float GlowTarget() const;
     float BellSwing() const;
     bool NotifBusy() const;
     bool StepNotif(float dt);
-    void AddNotification(const std::wstring& app, const std::wstring& title, const std::wstring& target);
+    void NotifyTail(bool banner);
+    void OnListenedNotif(std::unique_ptr<NotifMsg> m);
+    void AddNotification(const std::wstring& app, const std::wstring& title, const std::wstring& target, uint32_t winId = 0, const std::wstring& body = L"");
+    int PreviewModeFor(const std::wstring& app) const;  // banner text for this app: its own rule, else the global setting
+    bool BannerCard() const;  // the notification preview is a card (not just a logo)
+    float BannerCardH() const;
+    void DeliverNotif(std::unique_ptr<NotifMsg> m);   // rules, exact-duplicate check, then show
+    int NotifMode(const NotifMsg& m) const;           // 0 show, 1 bell only, 2 mute
+    void RemoveWinNotif(uint32_t id);                 // dismissed in Windows
+    void FlushHeldPL();                               // Phone Link copies nobody else matched
+
     void ActivateNotif(size_t index);   // opens the source app, marks that one read
-    int NotifRowAt(int x, int y) const; // index into notifs_ of the row under the cursor, or -1
+    int NotifRowAt(int x, int y, int* part = nullptr) const;  // index into nrows_ of the row under the cursor, or -1 (part: 0 body, 1 dismiss, 2 quiet, 3 stack chip)
+    void RebuildNotifRows();                                  // stacks per app, newest first
+    void DismissNotif(size_t ni);                             // one notification, here and in Windows
+    void DismissApp(const std::wstring& app);                 // a whole stack
+    void ToggleStack(size_t row);
+    void UpdateNotifHover(int x, int y);
+    // Control Center slide
+    bool OnControlsSlide() const;
+    int CtrlHitAt(int x, int y) const;  // 0..13 tile, 100 volume, 101 speaker, 102 CPU/RAM strip, 103 brightness, -1 none
+    void RefreshCtrl(bool force);
+    void SetSysVolAt(int x);
+    void CtrlTileAction(int i);
+    void SetGameMode(bool on);
     float BannerAlpha() const;
     // ---- pill states (Phase 2.3)
     void UpdateClock(bool animate);
@@ -215,6 +268,12 @@ private:
     float ToastAlpha() const;
     // now playing
     MediaSession media_;
+    NotifListener notifListener_;
+    struct NotifSeen { std::wstring all, body; ULONGLONG t; };
+    std::vector<NotifSeen> seenDesk_;  // recent notifications from real apps (what a Phone Link copy is compared with)
+    std::vector<std::pair<std::unique_ptr<NotifMsg>, ULONGLONG>> heldPL_;  // Phone Link copies waiting briefly for the desktop original
+    std::vector<ULONGLONG> notifBurst_;  // arrival ticks: a flood turns into bell-only
+    std::vector<std::pair<uint64_t, ULONGLONG>> recentNotif_;  // (hash of text, tick) for duplicate removal
     MediaInfo mi_;
     bool mediaTimer_ = false;
     // lyrics panel (opens to the right of the player)
@@ -226,7 +285,7 @@ private:
     void UpdateVinylTimer();
     float vinylVel_ = 0.f, vinylAngle_ = 0.f, lastVinylT_ = 0.f, playA_ = 0.f;  // the record spins up and winds down
     bool lyricsOn_ = false;     // the lyrics button's state; it survives collapsing (the idle pill then shows the lines)
-    bool hideHotkeyOn_ = false, lyricsHotkeyOn_ = false;
+    bool hideHotkeyOn_ = false, lyricsHotkeyOn_ = false, launcherHotkeyOn_ = false, micHotkeyOn_ = false;
     float artSwapT_ = -10.f;         // when the record last swapped its label mid-spin
     std::wstring idleLyric_, idleLyricPrev_;
     float lyrChangeT_ = -10.f;
@@ -251,6 +310,7 @@ private:
     void RequestLyrics();
     void UpdateLyricsIdx();
     bool volOpen_ = false, volDrag_ = false;  // the volume slider over the control row
+    float volShown_ = -1.f, muteA_ = 0.f;      // eased volume and mute for the slider animation
     float volPreMute_ = 0.5f;                  // volume to come back to when unmuting
     void ToggleMute();
     float volAnim_ = 0.f, volume_ = -1.f;      // volume_: 0..1 of the playing app, -1 unknown
@@ -264,7 +324,11 @@ private:
     void EndSeek(bool commit);
     bool MediaActive() const { return mi_.active && !mi_.title.empty() && !mediaStale_; }
     bool MusicIdle() const;
+    const wchar_t* OwnerName() const;  // the priority ladder's current winner
     int64_t MediaPosMs() const;
+    bool AnyPlaying() const;  // any open player is playing
+    std::vector<MediaSource> msrc_;  // every open player (the pills on the Music slide)
+    bool anyPlayingPrev_ = false;
     int MediaHit(int x, int y, float* frac) const;  // 1 prev, 2 play/pause, 3 next, 4 seek bar (frac), 0 none
     void OnMediaChanged();
     void UpdateMediaTimer();
@@ -285,6 +349,7 @@ private:
     void CloseNotifList();   // marks everything read
     bool BellHit(int x, int y) const;
     bool ClearHit(int x, int y) const;
+    bool SilentHit(int x, int y) const;
     float NotifMaxScroll() const;
 
     // File Dock actions
@@ -302,6 +367,8 @@ private:
     void UpdateRegion();
     void Invalidate() { if (!animating_) RenderNow(); }
     Scene BuildScene() const;
+    mutable int shelfSeen_ = 0;          // for the shelf icon's bounce when a file lands
+    mutable float shelfPopT_ = -10.f;
 
     HINSTANCE hi_ = nullptr;
     HWND hwnd_ = nullptr;
@@ -334,7 +401,41 @@ private:
     struct AppIconRef { uint32_t key; std::shared_ptr<const std::vector<uint32_t>> px; };
     std::unordered_map<std::wstring, AppIconRef> appIcons_;  // by target
     uint32_t nextIconKey_ = 1;
+    // Launcher icons load on a worker thread (shell icon extraction is slow): typing never waits on it.
+    struct IconDone { std::wstring target; std::vector<uint32_t> px; bool ok; };
+    std::thread iconTh_;
+    std::mutex iconMtx_;
+    std::condition_variable iconCv_;
+    std::deque<std::wstring> iconQ_;
+    std::unordered_set<std::wstring> iconAsked_;  // UI thread only: targets already queued
+    bool iconStop_ = false;
+    void IconWorker();
+    void AskIcon(const std::wstring& target);
     std::vector<NotifLine> notifs_;   // oldest first
+    std::vector<NRow> nrows_;         // what the list shows: stacks per app, newest first
+    std::unordered_set<std::wstring> openGroups_;
+    int notifHover_ = -1, notifHoverPart_ = 0;
+    float ctrlVol_ = -1.f;
+    bool ctrlMuted_ = false, ctrlDrag_ = false;
+    int ctrlMic_ = -1, ctrlHover_ = -1;
+    double ctrlT_ = 0.0;
+    bool gameMode_ = false, awake_ = false, ctrlPanel_ = false, ctrlTimer_ = false;
+    bool gamePrevDnd_ = false, gamePrevAwake_ = false, gameBoosted_ = false;
+    int gamePrevMode_ = 1;           // the Windows power mode to put back when Game mode ends
+    int powerMode_ = -1;             // current Windows power mode (-1 unsupported)
+    mydock::BatteryInfo batt_;
+    float ctrlBright_ = -1.f;        // laptop brightness 0..1, -1 = none / unknown
+    bool ctrlBrDrag_ = false, brightNone_ = false;
+    double brightT_ = -100.0;
+    int radioAir_ = -1, radioHot_ = 0;   // radioHot_: 1 on, 0 off/unknown, -1 cannot              // 1 = every radio off
+    void SetBrightAt(int x);
+    void ShowOutputMenu();
+    float ctrlPanelA_ = 0.f;
+    int cpuPct_ = 0, ramPct_ = 0, ctrlConfirm_ = -1;
+    double ctrlConfirmT_ = 0.0, radioT_ = -10.0;
+    bool radioBusy_ = false;
+    int radioWifi_ = -1, radioBt_ = -1;  // 1 on, 0 off, <0 unknown / not allowed
+    std::vector<CtrlApp> ctrlApps_;
     bool clipOpen_ = false;
     float clipOpenAnim_ = 0.f;
     bool notifOpen_ = false;
@@ -408,6 +509,13 @@ private:
     bool hoverClose_ = false;
     int hoverClip_ = -1;
     int flashClip_ = -1;
+    bool microNow_ = false;    // browser in front and nothing to show: the notch is a thin sliver at the top edge so tabs stay clickable
+    bool microGrown_ = false;  // rested on the sliver long enough: it has swelled a little, the next click opens the notch
+    bool microDwell_ = false;  // the "rest here" timer is running
+    bool MicroNow() const;
+    bool passThru_ = false;    // a click was handed to the window underneath; the notch is briefly click-through
+    bool menuOpen_ = false;    // one of our popup menus is showing: the notch must not collapse under it
+    int pressLn_ = -1;         // launcher file row pressed: a click runs it on release, a pull drags the file out
     int pressTile_ = -1;       // tile pressed, may turn into a drag-out
     POINT pressPt_{};
     // selection (item ids) and the click-and-hold rubber-band marquee
@@ -420,6 +528,38 @@ private:
     bool pressWasSelected_ = false;
 
     // inline zip-name editor (0 none, 1 new zip, 2 rename existing zip)
+    // ---- launcher (editMode_ == 4 while it is open; editText_ is the query)
+    Launcher launcher_;
+    FileSearch fileSearch_;
+    std::vector<FileHit> fileHits_;
+    std::wstring fileHitsFor_;
+    bool launchRestoreHidden_ = false, launchCollapseOnClose_ = false;
+    int launchTop_ = 0;  // first visible result row
+    void LauncherSelect(int i);
+    bool launchOpen_ = false;
+    float launchA_ = 0.f, launchSel_ = 0.f, launchSelPos_ = 0.f, launchScrollPos_ = 0.f;
+    double launchT0_ = -10, launchPopT_ = -10;
+    int launchConfirm_ = -1;
+    double launchConfirmT_ = 0;
+    bool launchFromCollapsed_ = false;
+    std::vector<LItem> launchItems_;
+    std::vector<LaunchRow> launchRows_;
+    int launchRecentN_ = 0;
+    std::wstring launchBrowse_;  // Tab > Browse folder: the folder being listed ("" = normal launcher)
+    void LauncherBrowseUp();
+    bool LauncherEmptyView() const { return editText_.empty() && launchBrowse_.empty(); }
+    float launchMs_ = 0.f;  // how long the last typed search took (Show FPS readout)
+    void OpenLauncher();
+    void CloseLauncher(bool collapse);
+    void LauncherQuery(bool resetSel = true);
+    float LauncherScrollWant() const;
+    bool launchEmptyPrev_ = true;
+    bool LauncherKey(WPARAM vk);
+    void LauncherRun(int idx, bool admin, bool newWindow = false);
+    void LauncherCommand(const LItem& it);
+    int LauncherHit(int x, int y) const;
+    bool LauncherDoorHit(int x, int y) const;
+    void FillIcon(const std::wstring& target, NotifLine& out);
     int editMode_ = 0;
     std::wstring editText_;
     int editCaret_ = 0;

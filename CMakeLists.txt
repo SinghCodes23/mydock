@@ -39,21 +39,47 @@ add_executable(mydock WIN32
   src/FileShelf.cpp
   src/MediaSession.cpp
   src/AppVolume.cpp
+  src/AppFront.cpp
   src/Lyrics.cpp
+  src/NotifListener.cpp
+  src/Launcher.cpp
+    src/Answers.cpp
+    src/Convert.cpp
+    src/PdfImage.cpp
+    src/Currency.cpp
+  src/FileSearch.cpp
+  src/FileIndex.cpp
+  src/SysControl.cpp
+  src/Radios.cpp
+  package/mydock.rc
   src/third_party/miniz.c)
 
 target_link_libraries(mydock PRIVATE
   mydock_common
   d2d1 dwrite d3d11 dxgi dcomp dwmapi
   windowscodecs shlwapi shcore
-  user32 gdi32 ole32 shell32 uuid advapi32 winhttp windowsapp)
+  user32 gdi32 ole32 shell32 uuid advapi32 winhttp windowsapp powrprof psapi wbemuuid oleaut32)
 
 set_target_properties(mydock PROPERTIES OUTPUT_NAME "mydock")
+# package/mydock.rc embeds our own manifest (package identity link): stop the linker adding a second one (CVT1100)
+target_link_options(mydock PRIVATE /MANIFEST:NO)
+
+# Put the package files next to the exe so the tray's "Set up notification reading" works straight from a Visual Studio build
+add_custom_command(TARGET mydock POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/package/AppxManifest.xml" "${CMAKE_SOURCE_DIR}/package/register.ps1" "$<TARGET_FILE_DIR:mydock>"
+    VERBATIM)
 
 # miniz is third-party C: no warnings noise
 set_source_files_properties(src/third_party/miniz.c PROPERTIES COMPILE_OPTIONS "/W0")
 
+# The settings app (Phase 5 begins): edits config.json and tells the running notch to reload
+add_executable(mydock_control WIN32 src/control/main.cpp src/control/control.rc)
+target_link_libraries(mydock_control PRIVATE mydock_common gdi32 dwmapi)
+
 # Throw-away spike: can a sparse-package identity read other apps' notifications? (see spike/notiflistener/README.md)
+option(MYDOCK_BUILD_SPIKE "Build the notification listener spike" ON)
+if(MYDOCK_BUILD_SPIKE)
 add_executable(notiflistener spike/notiflistener/main.cpp spike/notiflistener/notiflistener.rc)
 target_link_libraries(notiflistener PRIVATE windowsapp ole32 user32)
 target_link_options(notiflistener PRIVATE /MANIFEST:NO)
+endif()

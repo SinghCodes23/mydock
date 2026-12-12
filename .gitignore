@@ -21,3 +21,18 @@ compile_commands.json
 config.json
 *.zip
 *.log
+
+# Signing keys: never commit or upload these
+*.pfx
+*.p12
+*.snk
+*.key
+*.pvk
+
+# Built installers
+installer/output/
+
+# Notification package staging
+installer/staging/
+*.msix
+*.cer
