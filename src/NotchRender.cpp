@@ -10,6 +10,7 @@ namespace mydock {
 using namespace layout;
 
 namespace {
+inline bool id0IsShelf(const std::vector<std::wstring>* ids, int i) { return ids && i >= 0 && i < (int)ids->size() && (*ids)[i] == L"clipboard"; }
 D2D1_COLOR_F White(float a) { return D2D1::ColorF(1.f, 1.f, 1.f, a); }
 float Clamp01(float v) { return std::clamp(v, 0.f, 1.f); }
 }  // namespace
@@ -135,7 +136,7 @@ void Renderer::Release() {
     fLabel_.Reset(); fIdleL_.Reset(); fIdleT_.Reset(); fIdleA_.Reset(); fLyric_.Reset(); fMedT_.Reset(); fClock_.Reset(); fTitle_.Reset(); fSmall_.Reset(); fRow_.Reset(); fHdr_.Reset(); fBtn_.Reset(); fTile_.Reset();
     ellipsis_.Reset(); dw_.Reset();
     effect_.Reset(); visual_.Reset(); target_.Reset(); dcomp_.Reset();
-    dc_.Reset(); d2dDevice_.Reset(); d2dFactory_.Reset();
+    pillGeo_.Reset(); dc_.Reset(); d2dDevice_.Reset(); d2dFactory_.Reset();
     swap_.Reset(); d3d_.Reset();
 }
 
@@ -180,9 +181,19 @@ void Renderer::Text(const wchar_t* t, UINT32 n, IDWriteTextFormat* f, const D2D1
 }
 
 void Renderer::Draw(const Scene& s) {
+    if (s.micro) {  // the thin sliver in a browser: nothing but a plain black pill
+        const float mh = std::max(s.pillH, 2.f), mw = s.pillW;
+        const float mx0 = (kWinW - mw) * 0.5f, mr = std::min(mh, 6.f);
+        brush_->SetColor(D2D1::ColorF(0.039f, 0.039f, 0.043f, 1.f));
+        dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(mx0, -mr, mx0 + mw, mh), mr, mr), brush_.Get());
+        return;
+    }
     const float h = std::max(s.pillH, 20.f);
     const float w = s.pillW;
-    const float x0 = (kWinW - w) * 0.5f;
+    const float pxScale = dpi_ / 96.f;
+    const float rawX0 = (kWinW - w) * 0.5f;
+    // At rest the pill sits on a whole device pixel (crisp); while it is still moving it is left alone, so nothing ever steps or shivers.
+    const float x0 = std::fabs(w - std::round(w)) < 0.02f ? std::round(rawX0 * pxScale) / pxScale : rawX0;
     const float r = std::min(15.f + 9.f * Clamp01(s.progress), h);
 
     // Pill: the rect starts above the window so the top corners are clipped -> flush with the
@@ -191,6 +202,12 @@ void Renderer::Draw(const Scene& s) {
     brush_->SetColor(D2D1::ColorF(0.039f, 0.039f, 0.043f, 1.f));  // matte black
     dc_->FillRoundedRectangle(rr, brush_.Get());
 
+    // While the launcher is up the window region is wider than the pill (for the underglow): keep slide content inside the pill.
+    const bool pillClip = s.launchA > 0.004f;
+    if (pillClip) {
+        dc_->SetTransform(D2D1::Matrix3x2F::Identity());
+        dc_->PushAxisAlignedClip(D2D1::RectF(x0, 0.f, x0 + w, h), D2D1_ANTIALIAS_MODE_ALIASED);
+    }
     if (noiseBrush_) {
         noiseBrush_->SetTransform(D2D1::Matrix3x2F::Translation(x0, 0));
         dc_->FillRoundedRectangle(rr, noiseBrush_.Get());
@@ -199,12 +216,30 @@ void Renderer::Draw(const Scene& s) {
     // Notification light: a soft warm glow from the top-right corner (where the bell sits). Filling the pill
     // itself with the gradient clips it to the pill shape for free.
     if (s.glow > 0.003f && EnsureGlow()) {
-        const float gr = (44.f + 34.f * Clamp01(s.progress)) * (1.f + 0.08f * (float)std::min(std::max(s.unread - 1, 0), 4));
-        glowBrush_->SetCenter(D2D1::Point2F(x0 + w - 16.f, 2.f));
-        glowBrush_->SetRadiusX(gr);
-        glowBrush_->SetRadiusY(gr);
-        glowBrush_->SetOpacity(s.glow);
-        dc_->FillRoundedRectangle(rr, glowBrush_.Get());
+        const float cardG = s.logo ? Clamp01(s.bannerP) : 0.f;  // on the notification card the light sits behind the bell and is stronger (the card is taller and darker)
+        const float gr = ((44.f + 34.f * Clamp01(s.progress)) * (1.f + 0.08f * (float)std::min(std::max(s.unread - 1, 0), 4))) * (1.f - cardG) + 92.f * cardG;
+        const float gcx = x0 + w - 16.f - 8.f * cardG, gcy = 2.f + (21.f - 2.f) * cardG;
+        const float gop = std::min(1.f, s.glow * (1.f + 0.6f * cardG));
+        if (s.accA > 0.01f && s.mediaOn) {  // music playing: the notification light takes the album's colour (mixed from the orange as it fades in)
+            const float m = Clamp01(s.accA);
+            const float c[3] = {1.f + (s.acc[0] - 1.f) * m, 0.54f + (s.acc[1] - 0.54f) * m, 0.17f + (s.acc[2] - 0.17f) * m};
+            const D2D1_GRADIENT_STOP st[3] = {{0.f, D2D1::ColorF(c[0], c[1], c[2], 1.f)}, {0.45f, D2D1::ColorF(c[0], c[1], c[2], 0.4f)},
+                                              {1.f, D2D1::ColorF(c[0], c[1], c[2], 0.f)}};
+            Ptr<ID2D1GradientStopCollection> coll;
+            Ptr<ID2D1RadialGradientBrush> tb;
+            if (SUCCEEDED(dc_->CreateGradientStopCollection(st, 3, &coll)) &&
+                SUCCEEDED(dc_->CreateRadialGradientBrush(D2D1::RadialGradientBrushProperties(D2D1::Point2F(gcx, gcy), D2D1::Point2F(0.f, 0.f), gr, gr),
+                                                         coll.Get(), &tb))) {
+                tb->SetOpacity(gop);
+                dc_->FillRoundedRectangle(rr, tb.Get());
+            }
+        } else {
+            glowBrush_->SetCenter(D2D1::Point2F(gcx, gcy));
+            glowBrush_->SetRadiusX(gr);
+            glowBrush_->SetRadiusY(gr);
+            glowBrush_->SetOpacity(gop);
+            dc_->FillRoundedRectangle(rr, glowBrush_.Get());
+        }
     }
 
     // 1px inner specular border (rgba 255,255,255,0.12), brighter while a file drag is over us.
@@ -214,6 +249,8 @@ void Renderer::Draw(const Scene& s) {
 
     // Content is laid out in pill-local coordinates.
     dc_->SetTransform(D2D1::Matrix3x2F::Translation(x0, 0));
+    pillGeo_.Reset();  // soft lights are clipped to the pill's own outline so none can spill past the rounded corners
+    if (d2dFactory_) d2dFactory_->CreateRoundedRectangleGeometry(D2D1::RoundedRect(D2D1::RectF(0.f, -r, w, h), r, r), &pillGeo_);
 
     // Do Not Disturb: a small orange ball with its own soft glow under it.
     auto ball = [&](float bx, float by, float a) {
@@ -238,7 +275,11 @@ void Renderer::Draw(const Scene& s) {
         const float labelRight = hasTimer ? w - 82.f - pad : w;
         const float labelLeft = hasTimer ? 0.f : 0.f;
         const float toastA = Clamp01(s.toastA);
-        const float quiet = (s.mini || s.hideIdle || s.musicIdle) ? 0.f : 1.f - toastA;  // the label and files badge give way to a toast
+        const float cardOwn = Clamp01(s.bannerP * 2.2f) * (s.logo ? 1.f : 0.f);  // the notification card owns the pill: clock and badges step aside
+        const float quiet = (s.mini || s.hideIdle || s.musicIdle || s.mediaOn || s.tmAlert >= 0.f) ? 0.f : (1.f - toastA) * (1.f - cardOwn);  // the label and files badge give way to a toast
+        // The idle pill holds one thing at a time: while it opens or closes only the clock is there. The files badge,
+        // timer mark and mic dot appear only once the pill has settled, and they give way to toasts and the alert.
+        const float qs = quiet * Clamp01(1.f - s.progress * 12.f) * (1.f - Clamp01(s.logoA * 3.f));  // ...and while a notification banner owns the pill
         if (s.clockText && !s.clockText->empty())
             DrawClock(labelLeft, labelRight, 0.f, h, *s.clockText, s.clockPrev ? *s.clockPrev : std::wstring(), s.clockRoll, idleA * quiet,
                       fLabel_.Get(), clockDigitW_, clockColonW_, 9.f);
@@ -246,9 +287,12 @@ void Renderer::Draw(const Scene& s) {
             Text(L"mydock", 6, fLabel_.Get(), D2D1::RectF(labelLeft, 0, labelRight, h), White(0.92f * idleA * quiet));
         const float L = s.idleExt * 0.5f;  // growth on each side: the logo lives in the left part, the bell in the right
         if (s.shelfCount > 0) {  // staged files: a tray icon with its count as a badge on the icon's corner
-            const float ta = idleA * quiet;
+            const float ta = idleA * qs;
             const float tcx = L + 17.f, cy = h * 0.5f;
-            DrawIcon(IconKind::Tray, tcx, cy + 1.f, 15.f, White(0.88f * ta));
+            { const float soft[3] = {1.f, 1.f, 1.f}; AccentGlow(tcx, cy, 17.f, 14.f, soft, 0.13f * ta); }  // a soft light behind the tray
+            const float pop = s.shelfPop < 0.55f ? std::sin(s.shelfPop / 0.55f * 3.14159f) * (1.f - s.shelfPop / 0.55f) * 3.f : 0.f;  // a small hop when a file lands
+            DrawIcon(IconKind::Shelf, tcx, cy - pop, 16.f, White(0.38f * ta), 2.2f);  // the filled body: the same drawing, fatter and fainter
+            DrawIcon(IconKind::Shelf, tcx, cy - pop, 16.f, White(0.96f * ta));
             wchar_t cnt[8];
             if (s.shelfCount > 99) wcscpy_s(cnt, L"99+");
             else swprintf_s(cnt, L"%d", s.shelfCount);
@@ -284,9 +328,9 @@ void Renderer::Draw(const Scene& s) {
             }
         }
         if (hasTimer) {
-            DrawIcon(s.tmMode == 1 ? IconKind::Stopwatch : IconKind::Hourglass, w - 70.f - pad, h * 0.5f, s.tmMode == 1 ? 15.f : 12.f, White(0.7f * idleA * quiet));
+            DrawIcon(s.tmMode == 1 ? IconKind::Stopwatch : IconKind::Hourglass, w - 70.f - pad, h * 0.5f, s.tmMode == 1 ? 15.f : 12.f, White(0.7f * idleA * qs));
             Text(s.timerText->c_str(), (UINT32)s.timerText->size(), fBtn_.Get(),
-                 D2D1::RectF(w - 60.f - pad, 0, w - 18.f - pad, h), White(0.85f * idleA * quiet));
+                 D2D1::RectF(w - 60.f - pad, 0, w - 18.f - pad, h), White(0.85f * idleA * qs));
         }
         if (s.tmAlert >= 0.f && !s.mini && !s.hideIdle) {  // time's up: a shaking hourglass and the seconds since
             const float aa = idleA * (1.f - toastA);
@@ -307,8 +351,8 @@ void Renderer::Draw(const Scene& s) {
             Text(ov, (UINT32)wcslen(ov), fIdleA_.Get(), D2D1::RectF(ax0, 17.f, ax1, 31.f), D2D1::ColorF(1.f, 0.62f, 0.2f, 0.9f * aa));
         }
         if (s.mic != MicState::None && !(s.musicIdle && s.media && !s.mini && !s.hideIdle)) {
-            brush_->SetColor(s.mic == MicState::Active ? D2D1::ColorF(0.204f, 0.78f, 0.349f, idleA * quiet)
-                                                       : D2D1::ColorF(1.f, 0.27f, 0.227f, idleA * quiet));
+            brush_->SetColor(s.mic == MicState::Active ? D2D1::ColorF(0.204f, 0.78f, 0.349f, idleA * qs)
+                                                       : D2D1::ColorF(1.f, 0.27f, 0.227f, idleA * qs));
             dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(w - 14.f - pad, h * 0.5f), 3.5f, 3.5f), brush_.Get());
         }
         if (toastA > 0.01f && s.toastText && !s.toastText->empty() && s.toastKind == 1) {
@@ -334,10 +378,11 @@ void Renderer::Draw(const Scene& s) {
             if (c2 > 0.f) dc_->DrawLine(a1, D2D1::Point2F(a1.x + (a2.x - a1.x) * c2, a1.y + (a2.y - a1.y) * c2), brush_.Get(), 1.9f);
             const float te = Clamp01((age - 0.16f) / 0.28f), tE = 1.f - (1.f - te) * (1.f - te) * (1.f - te);
             const float right = w - (idleBell ? 32.f : 12.f);
-            Text(s.toastText->c_str(), (UINT32)s.toastText->size(), fLabel_.Get(), D2D1::RectF(40.f + (1.f - tE) * 8.f, 0.f, right, h), White(0.95f * tE * ta));
-            if (s.toastSub && !s.toastSub->empty()) {
+            const bool two = s.toastSub && !s.toastSub->empty();  // "Copied" over a grey peek of what was copied, left-aligned like the music title
+            Text(s.toastText->c_str(), (UINT32)s.toastText->size(), fIdleT_.Get(), D2D1::RectF(42.f + (1.f - tE) * 8.f, two ? 3.f : 0.f, right, two ? 18.f : h), White(0.95f * tE * ta));
+            if (two) {
                 const float se = Clamp01((age - 0.30f) / 0.30f);
-                Text(s.toastSub->c_str(), (UINT32)s.toastSub->size(), fSmall_.Get(), D2D1::RectF(94.f + (1.f - se) * 6.f, 0.f, right, h), White(0.5f * se * ta));
+                Text(s.toastSub->c_str(), (UINT32)s.toastSub->size(), fIdleA_.Get(), D2D1::RectF(42.f + (1.f - se) * 6.f, 17.f, right, 31.f), White(0.5f * se * ta));
             }
         } else if (toastA > 0.01f && s.toastText && !s.toastText->empty()) {
             const D2D1_COLOR_F ic = s.toastWarn ? D2D1::ColorF(1.f, 0.54f, 0.17f, toastA * idleA) : White(0.92f * toastA * idleA);
@@ -348,7 +393,7 @@ void Renderer::Draw(const Scene& s) {
         if (s.musicIdle && s.media && !s.mini && !s.hideIdle && s.tmAlert < 0.f) {  // collapsed while music plays: art left, title, level bars right
             // a record turning on the left, title over artist, live level bars on the right. While a notification
             // preview widens the pill, this stays centred and the logo / bell take the growth zones either side.
-            const float ma = idleA * (1.f - toastA), Lx = s.idleExt * 0.5f;
+            const float ma = idleA * (1.f - toastA) * (1.f - cardOwn), Lx = s.idleExt * 0.5f;  // (the now-playing pill gives way to the notification card)
             const bool bellInline = idleBell && Lx < 20.f;  // bell shares the right end with the bars
             const float rb = bellInline ? 20.f : 0.f;
             const float tx0 = Lx + 39.f, tx1 = w - Lx - 36.f - rb - (s.tmActive ? 18.f : 0.f);
@@ -425,7 +470,7 @@ void Renderer::Draw(const Scene& s) {
             DrawIcon(IconKind::Bell, w * 0.5f, h * 0.5f, 12.f, White(0.95f * idleA), 4.2f, s.bellRot, 12.f, 3.f);
             DrawIcon(IconKind::Bell, w * 0.5f, h * 0.5f, 12.f, White(0.95f * idleA), 1.f, s.bellRot, 12.f, 3.f);
         } else if (idleBell) {
-            DrawIcon(IconKind::Bell, w - 17.f, h * 0.5f, 12.f, White(0.9f * idleA * (1.f - toastA)), 1.f, s.bellRot, 12.f, 3.f);  // (not `quiet`: the music pill hides that, the bell must stay)
+            DrawIcon(IconKind::Bell, w - 17.f, h * 0.5f, 12.f, White(0.9f * idleA * (1.f - toastA) * (1.f - (s.logo ? Clamp01(s.bannerP * 2.2f) : 0.f))), 1.f, s.bellRot, 12.f, 3.f);  // (not `quiet`: the music pill hides that, the bell must stay)
             if (s.dnd) ball(w - 11.f, h * 0.5f - 6.f, idleA);
         }
     }
@@ -473,6 +518,10 @@ void Renderer::Draw(const Scene& s) {
                         DrawMusicSlide(s, cx - w * 0.5f, w, a);
                         continue;
                     }
+                    if (ids && i < (int)ids->size() && (*ids)[i] == L"controls") {
+                        DrawControlsSlide(s, cx - w * 0.5f, w, a);
+                        continue;
+                    }
                     if (ids && i < (int)ids->size() && (*ids)[i] == L"clock" && s.tmText) {
                         DrawTimerSlide(s, cx - w * 0.5f, w, a);
                         continue;
@@ -484,6 +533,13 @@ void Renderer::Draw(const Scene& s) {
                         if (s.dateText && !s.dateText->empty())
                             Text(s.dateText->c_str(), (UINT32)s.dateText->size(), fSmall_.Get(),
                                  D2D1::RectF(cx - w * 0.5f, 66.f, cx + w * 0.5f, 84.f), White(0.55f * a));
+                        if (s.batPct >= 0 && (s.batAc || s.batPct <= 30)) {  // only when it matters: charging, or running low
+                            const float bx = cx - w * 0.5f + 36.f, by = 20.f;
+                            DrawIcon(s.batAc ? IconKind::BatteryBolt : IconKind::Battery, bx + 7.f, by, 15.f, White((s.batPct <= 15 && !s.batAc ? 0.95f : 0.7f) * a));
+                            wchar_t bt[8];
+                            swprintf_s(bt, L"%d%%", s.batPct);
+                            Text(bt, (UINT32)wcslen(bt), fSmall_.Get(), D2D1::RectF(bx + 17.f, by - 9.f, bx + 49.f, by + 9.f), White(0.7f * a));
+                        }
                         continue;
                     }
                     const std::wstring& t = (*titles)[i];
@@ -502,11 +558,12 @@ void Renderer::Draw(const Scene& s) {
                     for (int i = 0; i < count; ++i) {
                         const float k = 1.f - std::min(1.f, std::fabs((float)i - s.slidePos));  // 1 = active, eases while sliding
                         const float cx = startX + i * gap;
-                        const float lift = 1.5f * k;  // the active icon floats up a little
+                        const float shelfPopY = (id0IsShelf(ids, i) && s.shelfPop < 0.55f) ? std::sin(s.shelfPop / 0.55f * 3.14159f) * (1.f - s.shelfPop / 0.55f) * 3.5f : 0.f;
+                        const float lift = 1.5f * k + shelfPopY;  // the active icon floats up a little (the shelf icon also hops when a file lands)
                         const std::wstring empty;
                         const std::wstring& id = (ids && i < (int)ids->size()) ? (*ids)[i] : empty;
                         const bool hasFiles = id == L"clipboard" && s.shelfCount > 0;
-                        const bool tmLive = id == L"clock" && (s.tmActive || s.tmAlert >= 0.f);  // a live timer: a small dot on the icon, the icon itself stays clean  // staged files: this icon is drawn filled
+                        const bool tmLive = id == L"clock" && (s.tmActive || s.tmAlert >= 0.f);  // a live timer: a ring around the icon
                         const float grey = hasFiles ? std::max(0.88f, 0.40f + 0.60f * k) : 0.40f + 0.60f * k;  // 0.40 = dull, 1.0 = white
                         const D2D1_COLOR_F col = D2D1::ColorF(grey, grey, grey, (0.55f + 0.45f * k) * expA);
                         IconKind kind;
@@ -516,15 +573,35 @@ void Renderer::Draw(const Scene& s) {
                                 DrawIcon(kind, cx, cy - lift, iconSize, D2D1::ColorF(1.f, 1.f, 1.f, 0.08f * k * expA), 4.0f);
                                 DrawIcon(kind, cx, cy - lift, iconSize, D2D1::ColorF(1.f, 1.f, 1.f, 0.12f * k * expA), 2.7f);
                             }
-                            if (hasFiles) DrawIcon(kind, cx, cy - lift, iconSize, D2D1::ColorF(1.f, 1.f, 1.f, 0.55f * expA), 3.4f);  // the fill
+                            if (hasFiles) DrawIcon(kind, cx, cy - lift, iconSize, D2D1::ColorF(1.f, 1.f, 1.f, 0.40f * expA), 2.3f);  // the fill: kept thin so the tray's shape still reads
                             DrawIcon(kind, cx, cy - lift, iconSize, col);
-                            if (tmLive) {  // a pulsing dot on the icon's top-right corner (amber when time is up, green while it runs)
-                                const float pulse = 0.5f + 0.5f * std::sin(s.musicT * (s.tmAlert >= 0.f ? 9.f : 3.f));
-                                const D2D1_POINT_2F dp = D2D1::Point2F(cx + iconSize * 0.42f, cy - lift - iconSize * 0.42f);
-                                brush_->SetColor(D2D1::ColorF(0.f, 0.f, 0.f, 0.9f * expA));
-                                dc_->FillEllipse(D2D1::Ellipse(dp, 4.f, 4.f), brush_.Get());
-                                brush_->SetColor(s.tmAlert >= 0.f ? D2D1::ColorF(1.f, 0.62f, 0.2f, expA) : D2D1::ColorF(0.30f, 0.85f, 0.45f, (0.75f + 0.25f * pulse) * expA));
-                                dc_->FillEllipse(D2D1::Ellipse(dp, 2.6f, 2.6f), brush_.Get());
+                            if (tmLive) {  // a thin ring around the icon: time left (timer) or the minute sweeping round (stopwatch)
+                                const float rr2 = iconSize * 0.80f, cyy = cy - lift;
+                                const bool up = s.tmAlert >= 0.f;
+                                const float pulse = 0.5f + 0.5f * std::sin(s.musicT * 9.f);
+                                const float frac = up ? 1.f : Clamp01(s.tmFrac);
+                                const bool low = !up && s.tmMode == 0 && s.tmFrac < 0.1f;
+                                const D2D1_COLOR_F rc = (up || low) ? White((up ? 0.55f + 0.45f * pulse : 0.6f + 0.4f * pulse) * expA)  // white only: it pulses when time is nearly up
+                                                                    : White(0.92f * expA);
+                                brush_->SetColor(White(0.12f * expA));
+                                dc_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cyy), rr2, rr2), brush_.Get(), 1.f);  // the track
+                                brush_->SetColor(rc);
+                                if (frac >= 0.995f) {
+                                    dc_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cyy), rr2, rr2), brush_.Get(), 1.2f);
+                                } else if (frac > 0.004f && d2dFactory_) {
+                                    Ptr<ID2D1PathGeometry> pg;
+                                    Ptr<ID2D1GeometrySink> sink;
+                                    if (SUCCEEDED(d2dFactory_->CreatePathGeometry(&pg)) && SUCCEEDED(pg->Open(&sink))) {
+                                        const float ang = frac * 6.2831853f;
+                                        const D2D1_POINT_2F p0 = D2D1::Point2F(cx, cyy - rr2), p1 = D2D1::Point2F(cx + rr2 * std::sin(ang), cyy - rr2 * std::cos(ang));
+                                        sink->BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+                                        sink->AddArc(D2D1::ArcSegment(p1, D2D1::SizeF(rr2, rr2), 0.f, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                                                                      frac > 0.5f ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL));
+                                        sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                                        sink->Close();
+                                        dc_->DrawGeometry(pg.Get(), brush_.Get(), 1.2f, iconStroke_.Get());
+                                    }
+                                }
                             }
                         } else {  // unknown slide id: fall back to the old dot
                             brush_->SetColor(col);
@@ -535,53 +612,42 @@ void Renderer::Draw(const Scene& s) {
             }
         }
     }
-    // ---- notification list (slides in over the slides, closing it marks everything read)
-    if (s.notifOpen > 0.01f && expAll > 0.01f) {
-        const float a = expAll * s.notifOpen;
-        const float lift = (1.f - s.notifOpen) * 8.f;  // drifts up into place
-        dc_->SetTransform(D2D1::Matrix3x2F::Translation(x0, lift));
-        Text(L"Notifications", 13, fHdr_.Get(), D2D1::RectF(20.f, 10.f, w - 90.f, 30.f), White(0.92f * a));
-        const size_t n = s.notifs ? s.notifs->size() : 0;
-        if (n) DrawIcon(IconKind::Clear, w - 52.f, 20.f, 13.f, White(0.55f * a));
-        const float top = 40.f, rowH = 38.f, bottom = h - 12.f;
-        if (!n) {
-            Text(L"No notifications", 16, fSmall_.Get(), D2D1::RectF(0, top, w, bottom), White(0.45f * a));
-        } else {
-            dc_->PushAxisAlignedClip(D2D1::RectF(10.f, top, w - 10.f, bottom), D2D1_ANTIALIAS_MODE_ALIASED);
-            for (size_t i = 0; i < n; ++i) {  // newest first
-                const NotifLine& nl = (*s.notifs)[n - 1 - i];
-                const float y = top + ((float)i - s.notifScroll) * rowH;
-                if (y > bottom || y + rowH < top) continue;
-                if (nl.iconKey) DrawAppIcon(nl, 27.f, y + 18.f, 22.f, (nl.read ? 0.55f : 1.f) * a);
-                else {
-                    brush_->SetColor(White(0.18f * a));
-                    dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(27.f, y + 18.f), 10.f, 10.f), brush_.Get());
-                }
-                if (!nl.read) {
-                    brush_->SetColor(D2D1::ColorF(1.f, 0.54f, 0.17f, a));
-                    dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(37.f, y + 9.f), 3.2f, 3.2f), brush_.Get());
-                }
-                Text(nl.app.c_str(), (UINT32)nl.app.size(), fHdr_.Get(), D2D1::RectF(46.f, y + 3.f, w - 24.f, y + 21.f),
-                     White((nl.read ? 0.60f : 0.95f) * a));
-                Text(nl.title.c_str(), (UINT32)nl.title.size(), fSmall_.Get(), D2D1::RectF(46.f, y + 19.f, w - 24.f, y + 35.f),
-                     White((nl.read ? 0.35f : 0.60f) * a));
-                if (i + 1 < n) {
-                    brush_->SetColor(White(0.06f * a));
-                    dc_->FillRectangle(D2D1::RectF(46.f, y + rowH - 1.f, w - 24.f, y + rowH), brush_.Get());
-                }
-            }
-            dc_->PopAxisAlignedClip();
-        }
+    // ---- notification centre (slides in over the slides, closing it marks everything read)
+    if (s.notifOpen > 0.01f && expAll > 0.01f) DrawNotifList(s, x0, w, h, expAll);
+    if (expAll > 0.01f && s.launchA < 0.99f) {  // the launcher's door: top-left of every expanded slide
+        dc_->SetTransform(D2D1::Matrix3x2F::Translation(x0, 0.f));
+        DrawIcon(IconKind::Magnifier, 16.f, 16.f, 13.f, White(0.5f * expAll * (1.f - s.notifOpen) * (1.f - s.dock.clipOpen) * (1.f - s.launchA)));
     }
+    if (pillClip) dc_->PopAxisAlignedClip();
+    if (s.launchA > 0.004f) DrawLauncher(s, x0, w, h);
     if (s.logo && s.logoA > 0.01f) {  // the newest unread app's logo: idle preview -> glides to a chip beside the bell -> shrinks into the bell
-        const float e = s.progress * s.progress * (3.f - 2.f * s.progress);
+        // The card's own height also raises `progress`; that must not count as the pill opening, or the text never appears.
+        const float pr = s.bannerP > 0.001f ? 0.f : s.progress;
+        const float e = pr * pr * (3.f - 2.f * pr);
         const float Lx = s.idleExt * 0.5f;
         float lx = std::max(Lx * 0.5f, 14.f) + ((w - 62.f) - std::max(Lx * 0.5f, 14.f)) * e;
         float ly = kIdleH * 0.5f + (20.f - kIdleH * 0.5f) * e;
         lx += ((w - 22.f) - lx) * s.logoShrink;
         ly += (20.f - ly) * s.logoShrink;
         dc_->SetTransform(D2D1::Matrix3x2F::Translation(x0, 0.f));
-        DrawAppIcon(*s.logo, lx, ly, 17.f * (1.f - 0.4f * s.logoShrink), s.logoA);
+        const float bp = s.bannerP * (1.f - e);  // the preview card (idle pill only)
+        if (bp > 0.001f) {
+            lx += (26.f - lx) * bp;
+            ly += (h * 0.5f - ly) * bp;
+        }
+        // the card's extra room goes to the words: the logo stays small, no plate
+        DrawAppIcon(*s.logo, lx, ly, (17.f + 5.f * bp) * (1.f - 0.4f * s.logoShrink), s.logoA);
+        if (bp > 0.05f) {  // the bell rides on the card's top right (count beside it when there are several)
+            const float ba = bp * s.logoA * (1.f - s.logoShrink);
+            DrawIcon(IconKind::Bell, w - 20.f, 21.f, 12.f, White(0.92f * ba), 1.f, s.bellRot, 12.f, 3.f);
+            if (s.unread > 1) {
+                wchar_t n[8];
+                swprintf_s(n, L"%d", s.unread > 99 ? 99 : s.unread);
+                Text(n, (UINT32)wcslen(n), fSmall_.Get(), D2D1::RectF(w - 46.f, 12.f, w - 33.f, 30.f), White(0.6f * ba));
+            }
+        }
+        const float ta = Clamp01((bp - 0.55f) / 0.45f) * s.logoA * (1.f - s.logoShrink);  // text follows once the card has mostly grown
+        if (ta > 0.01f) DrawBannerText(*s.logo, s.bannerMode, w, h, ta);
     }
     if (s.debugText && !s.debugText->empty() && s.progress > 0.5f) {
         dc_->SetTransform(D2D1::Matrix3x2F::Translation(x0, 0.f));
@@ -611,6 +677,299 @@ void Renderer::Draw(const Scene& s) {
     }
 }
 
+
+
+// ------------------------------------------------------------------ launcher
+float Renderer::TextW(IDWriteTextFormat* f, const wchar_t* t, UINT32 n) {
+    if (!dw_ || !f || n == 0) return 0.f;
+    Ptr<IDWriteTextLayout> lay;
+    if (FAILED(dw_->CreateTextLayout(t, n, f, 2000.f, 40.f, &lay))) return 0.f;
+    DWRITE_TEXT_METRICS m{};
+    lay->GetMetrics(&m);
+    return m.widthIncludingTrailingWhitespace;
+}
+
+// The notification card's text: the sender, then up to two lines of the message cut with "..." (like macOS).
+// The notification centre: the same app's notifications stack into one card (tap to open the stack), every row shows
+// how long ago it came, and the row under the cursor offers dismiss and quiet.
+void Renderer::DrawNotifList(const Scene& s, float x0, float w, float h, float expAll) {
+    const float a = expAll * s.notifOpen;
+    const float lift = (1.f - s.notifOpen) * 8.f;  // drifts up into place
+    dc_->SetTransform(D2D1::Matrix3x2F::Translation(x0, lift));
+    Text(L"Notifications", 13, fHdr_.Get(), D2D1::RectF(20.f, 10.f, w - 120.f, 30.f), White(0.92f * a));
+    {  // Silent (Do Not Disturb): the bell, struck through when it is on
+        const bool on = s.dnd;
+        const float bx = w - 84.f, by = 20.f;
+        if (on) {
+            brush_->SetColor(White(0.9f * a));
+            dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bx - 14.f, by - 11.f, bx + 14.f, by + 11.f), 11.f, 11.f), brush_.Get());
+        }
+        const D2D1_COLOR_F ic = on ? D2D1::ColorF(0.06f, 0.06f, 0.07f, a) : White(0.55f * a);
+        DrawIcon(IconKind::Bell, bx, by, 13.f, ic);
+        brush_->SetColor(ic);
+        dc_->DrawLine(D2D1::Point2F(bx - 6.f, by - 6.f), D2D1::Point2F(bx + 6.f, by + 6.f), brush_.Get(), 1.4f);
+    }
+    const size_t nn = s.notifs ? s.notifs->size() : 0;
+    const size_t nr = s.nrows ? s.nrows->size() : 0;
+    if (nn) DrawIcon(IconKind::Clear, w - 52.f, 20.f, 13.f, White(0.55f * a));
+    const float top = kNotifTop, rowH = kNotifRowH, bottom = h - 8.f;
+    if (!nr) {
+        Text(L"No notifications", 16, fSmall_.Get(), D2D1::RectF(0, top, w, bottom), White(0.45f * a));
+        return;
+    }
+    dc_->PushAxisAlignedClip(D2D1::RectF(8.f, top - 2.f, w - 8.f, bottom), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    auto ago = [&](long long t) -> std::wstring {
+        const long long d = std::max(0ll, s.nowTime - t);
+        if (!t || d < 45) return L"now";
+        if (d < 3600) return std::to_wstring(d / 60 + (d % 60 >= 30 ? 1 : 0)) + L"m";
+        if (d < 86400) return std::to_wstring(d / 3600) + L"h";
+        return std::to_wstring(d / 86400) + L"d";
+    };
+    for (size_t i = 0; i < nr; ++i) {
+        const NRow& row = (*s.nrows)[i];
+        const NotifLine& nl = (*s.notifs)[row.ni];
+        const float y = top + ((float)i - s.notifScroll) * rowH;
+        if (y > bottom || y + rowH < top - 4.f) continue;
+        const float edge = std::min(Clamp01((y - top + 14.f) / 22.f), Clamp01((bottom - y - 2.f) / 18.f));  // rows fade at the list's edges
+        const float ra = a * (0.35f + 0.65f * edge);
+        const bool hov = s.notifHover == (int)i;
+        const float ind = row.kind == 2 ? 14.f : 0.f;
+        const float cl = 10.f + ind, cr = w - 10.f, ct = y + 2.f, cb = y + rowH - 8.f;
+        if (row.kind == 1 && !row.open) {  // the edges of the cards stacked behind the first one
+            brush_->SetColor(White(0.028f * ra));
+            dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cl + 8.f, cb - 4.f, cr - 8.f, cb + 3.f), 8.f, 8.f), brush_.Get());
+            brush_->SetColor(White(0.018f * ra));
+            dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cl + 16.f, cb - 4.f, cr - 16.f, cb + 6.f), 8.f, 8.f), brush_.Get());
+        }
+        brush_->SetColor(White((nl.read ? 0.05f : 0.085f) * ra + (hov ? 0.045f * ra : 0.f)));
+        dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cl, ct, cr, cb), 12.f, 12.f), brush_.Get());
+        const float icx = cl + 20.f, icy = (ct + cb) * 0.5f;
+        if (nl.iconKey) DrawAppIcon(nl, icx, icy, 24.f, (nl.read ? 0.6f : 1.f) * ra);
+        else {
+            brush_->SetColor(White(0.18f * ra));
+            dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(icx, icy), 11.f, 11.f), brush_.Get());
+        }
+        if (!nl.read) {  // unread: a white dot on the icon's corner
+            brush_->SetColor(White(0.95f * ra));
+            dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(icx - 10.f, icy - 11.f), 3.4f, 3.4f), brush_.Get());
+        }
+        const float tx = cl + 40.f;
+        const std::wstring when = ago(nl.when);
+        const float btnW = hov ? 62.f : 0.f;  // room for the two buttons while hovered
+        const float whenW = TextW(fIdleA_.Get(), when.c_str(), (UINT32)when.size());
+        const std::wstring& sender = nl.title.empty() ? nl.app : nl.title;
+        Text(sender.c_str(), (UINT32)sender.size(), fHdr_.Get(), D2D1::RectF(tx, ct + 6.f, cr - 14.f - whenW - 8.f - btnW, ct + 22.f), White((nl.read ? 0.66f : 0.97f) * ra));
+        if (!hov) Text(when.c_str(), (UINT32)when.size(), fIdleA_.Get(), D2D1::RectF(cr - 12.f - whenW, ct + 8.f, cr - 12.f, ct + 22.f), White(0.38f * ra));
+        std::wstring sub = !nl.body.empty() ? nl.body : nl.app;
+        for (auto& ch : sub) if (ch == L'\r' || ch == L'\n' || ch == L'\t') ch = L' ';
+        float subR = cr - 14.f;
+        if (row.kind == 1) {  // the stack's size
+            const std::wstring cnt = (row.open ? L"\u2212" : L"+") + std::to_wstring(row.open ? row.count : row.count - 1);
+            const float cw = TextW(fIdleA_.Get(), cnt.c_str(), (UINT32)cnt.size()) + 10.f;
+            brush_->SetColor(White(0.11f * ra));
+            dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cr - 12.f - cw, cb - 19.f, cr - 12.f, cb - 6.f), 6.5f, 6.5f), brush_.Get());
+            Text(cnt.c_str(), (UINT32)cnt.size(), fIdleA_.Get(), D2D1::RectF(cr - 12.f - cw + 5.f, cb - 19.f, cr - 12.f - 2.f, cb - 6.f), White(0.78f * ra));
+            subR = cr - 12.f - cw - 8.f;
+        }
+        Text(sub.c_str(), (UINT32)sub.size(), fSmall_.Get(), D2D1::RectF(tx, ct + 23.f, subR, ct + 40.f), White((nl.read ? 0.38f : 0.62f) * ra));
+        if (hov) {  // quiet (bell with a slash) and dismiss (x)
+            const float by = ct + 15.f, xq = cr - 52.f, xd = cr - 24.f;
+            const bool hq = s.notifHoverPart == 2, hd = s.notifHoverPart == 1;
+            brush_->SetColor(White((hq ? 0.18f : 0.08f) * ra));
+            dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(xq, by), 11.f, 11.f), brush_.Get());
+            brush_->SetColor(White((hd ? 0.18f : 0.08f) * ra));
+            dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(xd, by), 11.f, 11.f), brush_.Get());
+            DrawIcon(IconKind::Bell, xq, by, 11.f, White(0.9f * ra), 1.f, 0.f, 12.f, 3.f);
+            brush_->SetColor(White(0.9f * ra));
+            dc_->DrawLine(D2D1::Point2F(xq - 5.f, by + 5.f), D2D1::Point2F(xq + 5.f, by - 5.f), brush_.Get(), 1.4f);
+            dc_->DrawLine(D2D1::Point2F(xd - 4.f, by - 4.f), D2D1::Point2F(xd + 4.f, by + 4.f), brush_.Get(), 1.5f);
+            dc_->DrawLine(D2D1::Point2F(xd + 4.f, by - 4.f), D2D1::Point2F(xd - 4.f, by + 4.f), brush_.Get(), 1.5f);
+        }
+    }
+    dc_->PopAxisAlignedClip();
+}
+
+void Renderer::DrawBannerText(const NotifLine& n, int mode, float w, float h, float alpha) {
+    if (!dw_ || !fMedT_ || !fRow_) return;
+    const float tx = 48.f, tw = std::max(40.f, w - tx - 44.f);  // room on the right for the bell and the count
+    const std::wstring sender = n.title.empty() ? n.app : n.title;
+    const float top = mode == 0 ? 9.f : 8.f;
+    Text(sender.c_str(), (UINT32)sender.size(), fMedT_.Get(), D2D1::RectF(tx, top, tx + tw, top + 19.f), White(0.97f * alpha));
+    std::wstring body = mode == 0 ? n.body : n.app;
+    if (body.empty()) body = n.app;
+    if (body.empty()) return;
+    auto layoutFor = [&](const std::wstring& t) {
+        Ptr<IDWriteTextLayout> lay;
+        if (SUCCEEDED(dw_->CreateTextLayout(t.c_str(), (UINT32)t.size(), fRow_.Get(), tw, 200.f, &lay))) lay->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        return lay;
+    };
+    const UINT32 maxLines = mode == 0 ? 2u : 1u;
+    for (int guard = 0; guard < 40; ++guard) {  // shorten until it fits in maxLines, ending in "..."
+        Ptr<IDWriteTextLayout> lay = layoutFor(body);
+        if (!lay) return;
+        UINT32 cnt = 0;
+        lay->GetLineMetrics(nullptr, 0, &cnt);
+        if (cnt <= maxLines) break;
+        std::vector<DWRITE_LINE_METRICS> lm(cnt);
+        lay->GetLineMetrics(lm.data(), cnt, &cnt);
+        size_t keep = 0;
+        for (UINT32 i = 0; i < maxLines; ++i) keep += lm[i].length;
+        if (guard > 0 && body.size() > 4) keep = body.size() - 4;
+        keep = std::min(keep, body.size());
+        while (keep > 1 && iswspace(body[keep - 1])) --keep;
+        body = body.substr(0, keep > 3 ? keep - (guard == 0 ? 1 : 0) : keep);
+        while (!body.empty() && (iswspace(body.back()) || body.back() == L'.')) body.pop_back();
+        body += L"\u2026";
+    }
+    const float by = top + 21.f;
+    Text(body.c_str(), (UINT32)body.size(), fRow_.Get(), D2D1::RectF(tx, by, tx + tw, std::min(h - 4.f, by + 36.f)), White((mode == 0 ? 0.66f : 0.45f) * alpha));
+}
+
+void Renderer::DrawLauncher(const Scene& s, float x0, float w, float h) {
+    const float a = Clamp01(s.launchA);
+    const float e = a * a * (3.f - 2.f * a);
+    dc_->SetTransform(D2D1::Matrix3x2F::Translation(x0, 0.f));
+    // Underglow, like a car's: a soft light that spills out from under the pill. The album's colour while music plays,
+    // otherwise a calm white. (Drawn first: the pill's own cover below hides the part that falls inside it.)
+    {
+        const float m = s.mediaOn ? Clamp01(s.accA) : 0.f;
+        const float c[3] = {1.f + (s.acc[0] - 1.f) * m, 1.f + (s.acc[1] - 1.f) * m, 1.f + (s.acc[2] - 1.f) * m};
+        const float al = (0.30f + 0.22f * m) * e;
+        const D2D1_GRADIENT_STOP st[4] = {{0.f, D2D1::ColorF(c[0], c[1], c[2], al)},
+                                          {0.45f, D2D1::ColorF(c[0], c[1], c[2], al * 0.42f)},
+                                          {0.75f, D2D1::ColorF(c[0], c[1], c[2], al * 0.12f)},
+                                          {1.f, D2D1::ColorF(c[0], c[1], c[2], 0.f)}};
+        Ptr<ID2D1GradientStopCollection> coll;
+        Ptr<ID2D1RadialGradientBrush> rb;
+        if (SUCCEEDED(dc_->CreateGradientStopCollection(st, 4, &coll))) {
+            const float rx = w * 0.5f + 26.f, ry = 38.f, cy = h - 8.f;
+            if (SUCCEEDED(dc_->CreateRadialGradientBrush(D2D1::RadialGradientBrushProperties(D2D1::Point2F(w * 0.5f, cy), D2D1::Point2F(0.f, 0.f), rx, ry), coll.Get(), &rb)))
+                dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(w * 0.5f, cy), rx, ry), rb.Get());
+        }
+    }
+    if (pillGeo_) {  // the slide underneath dims away (the same matte black as the pill)
+        brush_->SetColor(D2D1::ColorF(0.039f, 0.039f, 0.043f, std::min(1.f, 1.35f * e)));
+        dc_->FillGeometry(pillGeo_.Get(), brush_.Get());
+    }
+    // The bar: grows out of the little magnifier in the corner.
+    const float bx0 = kLnPadX, bx1full = w - kLnPadX, by0 = kLnBarY0, by1 = kLnBarY0 + kLnBarH;
+    const float bx1 = bx0 + 32.f + (bx1full - bx0 - 32.f) * e;
+    brush_->SetColor(White(0.075f * e));
+    dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bx0, by0, bx1, by1), 16.f, 16.f), brush_.Get());
+    brush_->SetColor(White(0.12f * e));
+    dc_->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bx0 + 0.5f, by0 + 0.5f, bx1 - 0.5f, by1 - 0.5f), 16.f, 16.f), brush_.Get(), 1.f);
+    DrawIcon(IconKind::Magnifier, bx0 + 16.f, (by0 + by1) * 0.5f, 14.f, White(0.75f * a));
+    const float ca = Clamp01((a - 0.35f) / 0.65f);  // the contents come in a beat after the bar
+    const float tx = bx0 + 36.f, ty0 = by0, ty1 = by1;
+    const bool hasText = s.launchText && !s.launchText->empty();
+    if (hasText) {
+        Text(s.launchText->c_str(), (UINT32)s.launchText->size(), fMedT_.Get(), D2D1::RectF(tx, ty0, bx1full - 14.f, ty1), White(0.96f * ca));
+        const int cp = std::clamp(s.launchCaret, 0, (int)s.launchText->size());
+        const float cx = tx + TextW(fMedT_.Get(), s.launchText->c_str(), (UINT32)cp);
+        brush_->SetColor(White(0.9f * ca));
+        dc_->FillRectangle(D2D1::RectF(cx + 0.5f, ty0 + 7.f, cx + 1.7f, ty1 - 7.f), brush_.Get());
+    } else {
+        Text(L"Search apps, files, or type a command", 37, fMedT_.Get(), D2D1::RectF(tx + 3.f, ty0, bx1full - 14.f, ty1), White(0.34f * ca));
+        brush_->SetColor(White(0.9f * ca));
+        dc_->FillRectangle(D2D1::RectF(tx, ty0 + 7.f, tx + 1.2f, ty1 - 7.f), brush_.Get());
+    }
+    const auto* rows = s.launchRows;
+    if (!rows || rows->empty()) {
+        if (hasText) Text(L"Nothing found", 13, fSmall_.Get(), D2D1::RectF(0, kLnRowY0 + 14.f, w, kLnRowY0 + 34.f), White(0.4f * ca));
+        else Text(L"Apps you open from here will show up here", 40, fSmall_.Get(), D2D1::RectF(0, kLnRowY0 + 4.f, w, kLnRowY0 + 24.f), White(0.3f * ca));
+        return;
+    }
+    const int n = (int)rows->size();
+    auto rowAlpha = [&](int i) {  // each row eases in a little after the one above
+        const float t = Clamp01((std::min(s.launchAge, s.launchPop) - 0.04f * (float)std::min(i, 7)) / 0.16f);
+        return ca * t * t * (3.f - 2.f * t);
+    };
+    auto iconFor = [&](const LaunchRow& r, float cx, float cy, float size, float al) {
+        if ((r.kind == 0 || r.kind == 1) && r.icon.iconKey) { DrawAppIcon(r.icon, cx, cy, size, al); return; }
+        IconKind ik = IconKind::Controls;
+        switch (r.kind) {
+            case 0: ik = IconKind::Clipboard; break;           // App without an icon yet
+            case 1: ik = IconKind::Shelf; break;               // File
+            case 2: ik = IconKind::Copy; break;                // Calc
+            case 3: case 4: ik = IconKind::Magnifier; break;   // Web, file search
+            case 5:
+                ik = r.cmd == 1 ? IconKind::Play : r.cmd == 2 ? IconKind::Next : r.cmd == 3 ? IconKind::Prev
+                   : r.cmd == 4 ? IconKind::Volume : r.cmd == 7 ? IconKind::Lyrics : r.cmd == 9 || r.cmd == 11 ? IconKind::Hourglass
+                   : r.cmd == 10 ? IconKind::Stopwatch : r.cmd == 12 ? IconKind::Volume : IconKind::Controls;
+                break;
+            case 7: ik = IconKind::Copy; break;
+            default: break;
+        }
+        DrawIcon(ik, cx, cy, size * 0.78f, White(0.85f * al));
+    };
+
+    if (s.launchEmpty) {  // recent apps as tiles
+        const int nRec = n;
+        const int i0 = std::clamp((int)std::floor(s.launchSel), 0, n - 1), i1 = std::min(i0 + 1, n - 1);
+        const float f = Clamp01(s.launchSel - (float)i0);
+        const float xa = LnTileX(w, i0, nRec), xb = LnTileX(w, i1, nRec), hx = xa + (xb - xa) * f;
+        {
+            const D2D1_ROUNDED_RECT hl = D2D1::RoundedRect(D2D1::RectF(hx + 3.f, kLnTileY0, hx + kLnTileW - 3.f, kLnTileY0 + kLnTileH), 12.f, 12.f);
+            brush_->SetColor(White(0.07f * ca));
+            dc_->FillRoundedRectangle(hl, brush_.Get());
+            brush_->SetColor(White(0.14f * ca));
+            dc_->DrawRoundedRectangle(hl, brush_.Get(), 1.f);
+        }
+        Text(L"Recent", 6, fIdleA_.Get(), D2D1::RectF(kLnPadX + 6.f, kLnBarY0 + kLnBarH + 4.f, 120.f, kLnTileY0), White(0.32f * ca));
+        for (int i = 0; i < n; ++i) {
+            const LaunchRow& r = (*rows)[(size_t)i];
+            const float al = rowAlpha(i), sel = std::max(0.f, 1.f - std::fabs(s.launchSel - (float)i));
+            const float x = LnTileX(w, i, nRec), cx = x + kLnTileW * 0.5f;
+            iconFor(r, cx, kLnTileY0 + 19.f - 1.5f * sel, 28.f, al);
+            Text(r.title.c_str(), (UINT32)r.title.size(), fTile_.Get(), D2D1::RectF(x + 2.f, kLnTileY0 + 35.f, x + kLnTileW - 2.f, kLnTileY0 + kLnTileH), White((0.55f + 0.4f * sel) * al));
+        }
+        return;
+    }
+
+    // typed search: up to 7 rows; the list scrolls with the selection (the top row leaves, a new one enters at the bottom)
+    const float top = kLnRowY0, bottom = h - 6.f;
+    const float selY = top + (s.launchSel - s.launchScroll) * kLnRowH;
+    brush_->SetColor(White(0.115f * ca));
+    dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(10.f, selY + 1.f, w - 10.f, selY + kLnRowH - 2.f), 11.f, 11.f), brush_.Get());
+    dc_->PushAxisAlignedClip(D2D1::RectF(0.f, top - 2.f, w, bottom), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    for (int i = 0; i < n; ++i) {
+        const LaunchRow& r = (*rows)[(size_t)i];
+        const float y = top + ((float)i - s.launchScroll) * kLnRowH;
+        if (y > bottom || y + kLnRowH < top - 4.f) continue;
+        const float al = rowAlpha(i), sel = std::max(0.f, 1.f - std::fabs(s.launchSel - (float)i));
+        const float edge = std::min(Clamp01((y - top + 10.f) / 18.f), Clamp01((bottom - y - 6.f) / 18.f));  // rows fade as they leave
+        const float shift = (1.f - al) * 6.f;  // rows rise into place
+        const float ra = al * edge;
+        iconFor(r, 34.f, y + 16.f + shift, 22.f, ra);
+        const bool conf = s.launchConfirm == i;
+        const std::wstring sub = conf ? std::wstring(L"Press Enter again to confirm") : r.sub;
+        const bool showAct = !r.act.empty() && sel > 0.4f;
+        float tagW = 0.f;
+        if (!r.tag.empty() && !showAct) tagW = TextW(fIdleA_.Get(), r.tag.c_str(), (UINT32)r.tag.size()) + 6.f;
+        const float tr = w - 24.f - (tagW > 0.f ? tagW + 8.f : 0.f);  // titles stop before the label
+        const float ty = sub.empty() ? 7.f : 2.f;                      // no second line: centre the title
+        if (r.kind == 2) {  // a calculation: the answer is the headline
+            Text(r.title.c_str(), (UINT32)r.title.size(), fMedT_.Get(), D2D1::RectF(58.f, y + 1.f + shift, w - 24.f, y + 19.f + shift), White(0.98f * ra));
+        } else {
+            Text(r.title.c_str(), (UINT32)r.title.size(), fHdr_.Get(), D2D1::RectF(58.f, y + ty + shift, tr, y + ty + 16.f + shift), White((0.72f + 0.26f * sel) * ra));
+        }
+        if (!sub.empty()) Text(sub.c_str(), (UINT32)sub.size(), fIdleA_.Get(), D2D1::RectF(58.f, y + 18.f + shift, tr, y + 32.f + shift), White((conf ? 0.85f : 0.40f) * ra));
+        if (tagW > 0.f)
+            Text(r.tag.c_str(), (UINT32)r.tag.size(), fIdleA_.Get(), D2D1::RectF(w - 24.f - tagW, y + 9.f + shift, w - 18.f, y + 25.f + shift), White(0.30f * ra));
+        if (showAct) {  // Tab: this row's quick actions
+            const float tw2 = TextW(fIdleT_.Get(), r.act.c_str(), (UINT32)r.act.size());
+            const float cx1 = w - 20.f, cx0 = cx1 - tw2 - 18.f;
+            if (r.actOn) {
+                brush_->SetColor(White(0.20f * ra * sel));
+                dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx0, y + 7.f + shift, cx1, y + 27.f + shift), 10.f, 10.f), brush_.Get());
+                Text(r.act.c_str(), (UINT32)r.act.size(), fIdleT_.Get(), D2D1::RectF(cx0 + 9.f, y + 7.f + shift, cx1 - 9.f, y + 27.f + shift), White(0.97f * ra * sel));
+            } else {
+                Text(r.act.c_str(), (UINT32)r.act.size(), fIdleA_.Get(), D2D1::RectF(cx0 + 9.f, y + 7.f + shift, cx1, y + 27.f + shift), White(0.30f * ra * sel));
+            }
+        }
+    }
+    dc_->PopAxisAlignedClip();
+}
 
 // ------------------------------------------------------------------ icons
 bool Renderer::EnsureGlow() {
@@ -650,7 +1009,9 @@ void Renderer::AccentGlow(float cx, float cy, float rx, float ry, const float* c
     Ptr<ID2D1RadialGradientBrush> rb;
     if (FAILED(dc_->CreateRadialGradientBrush(D2D1::RadialGradientBrushProperties(D2D1::Point2F(cx, cy), D2D1::Point2F(0.f, 0.f), rx, ry),
                                               coll.Get(), &rb))) return;
+    if (pillGeo_) dc_->PushLayer(D2D1::LayerParameters1(D2D1::RectF(cx - rx, cy - ry, cx + rx, cy + ry), pillGeo_.Get()), nullptr);
     dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rx, ry), rb.Get());
+    if (pillGeo_) dc_->PopLayer();
 }
 
 // One lyric line in the idle pill: a single line if it fits, otherwise split in two halves at the space nearest the middle.
@@ -677,14 +1038,25 @@ void Renderer::IdleLyricLine(const std::wstring& t, float x0, float x1, float h,
         Text(t.c_str(), (UINT32)t.size(), fIdleT_.Get(), D2D1::RectF(x0, yOff, x1, h + yOff), White(0.97f * a));
         return;
     }
-    size_t cut = std::wstring::npos;
-    const size_t mid = t.size() / 2;
-    for (size_t d = 0; d <= mid && cut == std::wstring::npos; ++d) {
-        if (mid >= d && t[mid - d] == L' ') cut = mid - d;
-        else if (mid + d < t.size() && t[mid + d] == L' ') cut = mid + d;
+    // too long for one line even at the widest pill: words fill the first line to the end, the rest goes on the second
+    std::wstring a1, a2;
+    {
+        size_t pos = 0;
+        while (pos < t.size()) {
+            size_t e = t.find(L' ', pos);
+            if (e == std::wstring::npos) e = t.size();
+            const std::wstring cand = t.substr(0, e);
+            if (!a1.empty() && width(cand, fIdleL_.Get()) > avail) break;
+            a1 = cand;
+            pos = e < t.size() ? e + 1 : e;
+        }
+        a2 = pos < t.size() ? t.substr(pos) : std::wstring();
+        while (!a2.empty() && width(a2, fIdleL_.Get()) > avail) {  // never spill outside the pill: end it with "..."
+            a2.pop_back();
+            while (!a2.empty() && (iswspace(a2.back()) || a2.back() == L'\u2026')) a2.pop_back();
+            if (width(a2 + L"\u2026", fIdleL_.Get()) <= avail) { a2 += L"\u2026"; break; }
+        }
     }
-    const std::wstring a1 = cut == std::wstring::npos ? t.substr(0, mid) : t.substr(0, cut);
-    const std::wstring a2 = cut == std::wstring::npos ? t.substr(mid) : t.substr(cut + 1);
     Text(a1.c_str(), (UINT32)a1.size(), fIdleL_.Get(), D2D1::RectF(x0, 2.f + yOff, x1, 17.5f + yOff), White(0.97f * a));
     Text(a2.c_str(), (UINT32)a2.size(), fIdleL_.Get(), D2D1::RectF(x0, 16.5f + yOff, x1, 31.f + yOff), White(0.97f * a));
 }
@@ -755,19 +1127,154 @@ void Renderer::DrawArt(const MediaInfo& m, float x, float y, float size, float r
     }
 }
 
+// Control Center: system volume, live CPU / RAM, then two rows of switches. White only; a switched-on tile turns solid white.
+void Renderer::DrawControlsSlide(const Scene& s, float L, float w, float a) {
+    const float pa = Clamp01(s.ctrlPanelA);
+    auto centred = [&](const wchar_t* t, float x0, float x1, float y0, float y1, D2D1_COLOR_F col) {  // (the small label format is left-aligned)
+        const float tw = TextW(fIdleA_.Get(), t, (UINT32)wcslen(t));
+        Text(t, (UINT32)wcslen(t), fIdleA_.Get(), D2D1::RectF((x0 + x1 - tw) * 0.5f, y0, (x0 + x1 + tw) * 0.5f + 2.f, y1), col);
+    };
+    // volume
+    {
+        const float x0 = L + kCtrlVolPad, x1 = L + w - kCtrlVolPad, y = kCtrlVolY;
+        const bool hs = s.ctrlHover == 101;
+        const float lv = s.sysVol < 0.f ? 0.f : (s.sysMuted ? 0.f : Clamp01(s.sysVol));
+        DrawIcon(s.sysMuted || s.sysVol <= 0.005f ? IconKind::VolumeMute : IconKind::Volume, L + 36.f, y, 16.f, White((hs ? 1.f : 0.8f) * a * (s.sysVol < 0.f ? 0.4f : 1.f)));
+        brush_->SetColor(White(0.13f * a));
+        dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x0, y - 3.f, x1, y + 3.f), 3.f, 3.f), brush_.Get());
+        const float kx = x0 + (x1 - x0) * lv;
+        brush_->SetColor(White((s.ctrlHover == 100 ? 0.98f : 0.88f) * a));
+        dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x0, y - 3.f, std::max(x0 + 6.f, kx), y + 3.f), 3.f, 3.f), brush_.Get());
+        brush_->SetColor(White(a));
+        const float kr = s.ctrlHover == 100 ? 7.5f : 6.f;
+        dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(std::max(x0 + 3.f, kx), y), kr, kr), brush_.Get());
+        if (s.sysVol >= 0.f) {
+            wchar_t n[8];
+            swprintf_s(n, L"%d", (int)std::lround(lv * 100.f));
+            Text(n, (UINT32)wcslen(n), fSmall_.Get(), D2D1::RectF(x1 + 10.f, y - 8.f, x1 + 38.f, y + 10.f), White(0.55f * a));
+        }
+    }
+    // brightness (laptop screens); on a desktop PC the CPU / RAM strip takes this place instead (tap: the apps using the most memory)
+    if (s.brightness >= 0.f) {
+        const float x0 = L + kCtrlVolPad, x1 = L + w - kCtrlVolPad, y = kCtrlStatsY;
+        const float lv = Clamp01(s.brightness);
+        const bool hv = s.ctrlHover == 103;
+        const float sx = L + 36.f;  // a small sun
+        brush_->SetColor(White(0.8f * a));
+        dc_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(sx, y), 3.4f, 3.4f), brush_.Get(), 1.5f);
+        for (int k = 0; k < 8; ++k) {
+            const float an = (float)k * 0.7853982f, c = std::cos(an), sn = std::sin(an);
+            dc_->DrawLine(D2D1::Point2F(sx + c * 5.6f, y + sn * 5.6f), D2D1::Point2F(sx + c * 7.4f, y + sn * 7.4f), brush_.Get(), 1.4f);
+        }
+        brush_->SetColor(White(0.13f * a));
+        dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x0, y - 3.f, x1, y + 3.f), 3.f, 3.f), brush_.Get());
+        const float kx = x0 + (x1 - x0) * lv;
+        brush_->SetColor(White((hv ? 0.98f : 0.88f) * a));
+        dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x0, y - 3.f, std::max(x0 + 6.f, kx), y + 3.f), 3.f, 3.f), brush_.Get());
+        brush_->SetColor(White(a));
+        const float kr = hv ? 7.5f : 6.f;
+        dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(std::max(x0 + 3.f, kx), y), kr, kr), brush_.Get());
+        wchar_t n[8];
+        swprintf_s(n, L"%d", (int)std::lround(lv * 100.f));
+        Text(n, (UINT32)wcslen(n), fSmall_.Get(), D2D1::RectF(x1 + 10.f, y - 8.f, x1 + 38.f, y + 10.f), White(0.55f * a));
+    } else {
+        const float y = kCtrlStatsY, hv = s.ctrlHover == 102 ? 1.f : 0.f;
+        const float half = (w - 60.f - 24.f) * 0.5f;
+        for (int k = 0; k < 2; ++k) {
+            const float x = L + 30.f + k * (half + 24.f);
+            const int v = std::clamp(k == 0 ? s.cpuPct : s.ramPct, 0, 100);
+            const wchar_t* lab = k == 0 ? L"CPU" : L"RAM";
+            Text(lab, 3, fIdleA_.Get(), D2D1::RectF(x, y - 8.f, x + 28.f, y + 8.f), White((0.5f + 0.2f * hv) * a));
+            const float bx0 = x + 28.f, bx1 = x + half - 30.f;
+            brush_->SetColor(White(0.12f * a));
+            dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bx0, y - 1.5f, bx1, y + 1.5f), 1.5f, 1.5f), brush_.Get());
+            brush_->SetColor(White((v > 85 ? 1.f : 0.75f) * a));
+            dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bx0, y - 1.5f, bx0 + std::max(3.f, (bx1 - bx0) * (float)v / 100.f), y + 1.5f), 1.5f, 1.5f), brush_.Get());
+            wchar_t n[8];
+            swprintf_s(n, L"%d%%", v);
+            Text(n, (UINT32)wcslen(n), fIdleA_.Get(), D2D1::RectF(bx1 + 4.f, y - 8.f, x + half + 2.f, y + 8.f), White(0.7f * a));
+        }
+    }
+    // switches
+    struct T { IconKind icon; std::wstring label; bool dim; };
+    static const wchar_t* kModes[4] = {L"Eco", L"Balanced", L"Better", L"Best"};
+    wchar_t batt[12] = L"AC";
+    if (s.battPct >= 0) swprintf_s(batt, L"%d%%", s.battPct);
+    const T tiles[kCtrlTiles] = {
+        {IconKind::Mic, s.micMuted == 1 ? L"Muted" : L"Mic", s.micMuted < 0},
+        {IconKind::Gamepad, L"Game", false},
+        {IconKind::Cup, L"Awake", false},
+        {IconKind::Wifi, L"Wi-Fi", false},
+        {IconKind::Bluetooth, L"Bluetooth", false},
+        {IconKind::Hotspot, L"Hotspot", s.hotspot < 0},
+        {IconKind::Airplane, L"Airplane", false},
+        {IconKind::Headphones, L"Output", false},
+        {s.battCharging ? IconKind::BatteryBolt : IconKind::Battery, batt, s.battPct < 0},
+        {IconKind::Captions, L"Captions", false},
+        {IconKind::Cast, L"Cast", false},
+        {IconKind::Chip, L"Apps", false},
+    };
+    const float ta = a * (1.f - pa);
+    if (ta > 0.01f)
+        for (int i = 0; i < kCtrlTiles; ++i) {
+            const float x = L + CtrlTileX(w, i % kCtrlCols), y = CtrlTileY(i / kCtrlCols);
+            const bool hv = s.ctrlHover == i, on = (s.ctrlOn >> i) & 1u;
+            const float da = tiles[i].dim ? 0.4f : 1.f;
+            brush_->SetColor(White((on ? 0.93f : (hv ? 0.15f : 0.075f)) * ta * (tiles[i].dim ? 0.6f : 1.f)));
+            dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + kCtrlTileW, y + kCtrlTileH), 11.f, 11.f), brush_.Get());
+            const D2D1_COLOR_F ic = on ? D2D1::ColorF(0.06f, 0.06f, 0.07f, ta) : White(0.9f * ta * da);
+            const float icx = x + kCtrlTileW * 0.5f, icy = y + 10.f;
+            DrawIcon(tiles[i].icon, icx, icy, 14.f, ic);
+            if (i == 0 && s.micMuted == 1) {  // a slash through the mic
+                brush_->SetColor(ic);
+                dc_->DrawLine(D2D1::Point2F(icx - 6.f, icy - 6.f), D2D1::Point2F(icx + 6.f, icy + 6.f), brush_.Get(), 1.5f);
+            }
+            centred(tiles[i].label.c_str(), x, x + kCtrlTileW, y + 18.f, y + 31.f, on ? D2D1::ColorF(0.1f, 0.1f, 0.11f, 0.85f * ta) : White(0.55f * ta * da));
+        }
+    // the apps using the most memory: a Close button asks the app to close (it may ask to save), after a second tap
+    if (pa > 0.01f) {
+        const float qa = a * pa;
+        wchar_t hd[64];
+        swprintf_s(hd, L"CPU %d%%   RAM %d%%   \u00B7   most memory", std::clamp(s.cpuPct, 0, 100), std::clamp(s.ramPct, 0, 100));
+        Text(hd, (UINT32)wcslen(hd), fIdleA_.Get(), D2D1::RectF(L + 30.f, 72.f, L + w - 30.f, 87.f), White(0.55f * qa));
+        const size_t n = s.ctrlApps ? s.ctrlApps->size() : 0;
+        if (!n) Text(L"No open apps found", 18, fSmall_.Get(), D2D1::RectF(L, 100.f, L + w, 125.f), White(0.45f * qa));
+        for (size_t i = 0; i < n && i < 3; ++i) {
+            const CtrlApp& ap = (*s.ctrlApps)[i];
+            const float y = kCtrlAppY0 + (float)i * kCtrlAppStep;
+            const bool hv = s.ctrlHover == 200 + (int)i, sure = s.ctrlConfirm == (int)i;
+            brush_->SetColor(White(0.06f * qa));
+            dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(L + 26.f, y, L + w - 26.f, y + 17.f), 8.5f, 8.5f), brush_.Get());
+            Text(ap.name.c_str(), (UINT32)ap.name.size(), fIdleA_.Get(), D2D1::RectF(L + 36.f, y + 1.f, L + w * 0.5f + 20.f, y + 16.f), White(0.9f * qa));
+            wchar_t m[24];
+            if (ap.mb >= 1024) swprintf_s(m, L"%.1f GB", (double)ap.mb / 1024.0); else swprintf_s(m, L"%u MB", ap.mb);
+            Text(m, (UINT32)wcslen(m), fIdleA_.Get(), D2D1::RectF(L + w * 0.5f + 20.f, y + 1.f, L + w - 98.f, y + 16.f), White(0.55f * qa));
+            const float cx0 = L + w - 90.f, cx1 = L + w - 32.f;
+            brush_->SetColor(White((sure ? 0.93f : (hv ? 0.22f : 0.12f)) * qa));
+            dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx0, y + 2.f, cx1, y + 15.f), 6.5f, 6.5f), brush_.Get());
+            const wchar_t* lab = sure ? L"Sure?" : L"Close";
+            centred(lab, cx0, cx1, y + 2.f, y + 15.f, sure ? D2D1::ColorF(0.1f, 0.1f, 0.11f, 0.9f * qa) : White(0.85f * qa));
+        }
+    }
+}
+
 void Renderer::DrawTimerSlide(const Scene& s, float L, float w, float a) {
     const float cx = L + w * 0.5f;
     const bool sw = s.tmMode == 1;
-    // Timer | Stopwatch switch
+    // Timer | Stopwatch | Focus switch: one highlight glides between the modes
     {
         const float x0 = cx - kTmSegW * 0.5f, x1 = cx + kTmSegW * 0.5f, y0 = kTmSegCy - kTmSegH * 0.5f, y1 = kTmSegCy + kTmSegH * 0.5f;
-        brush_->SetColor(White(0.09f * a));
+        const float cw = kTmSegW / 3.f;
+        brush_->SetColor(White(0.08f * a));
         dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x0, y0, x1, y1), 11.f, 11.f), brush_.Get());
-        const float hx = sw ? cx : x0;
-        brush_->SetColor(White(0.16f * a));
-        dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(hx + 2.f, y0 + 2.f, hx + kTmSegW * 0.5f - 2.f, y1 - 2.f), 9.f, 9.f), brush_.Get());
-        Text(L"Timer", 5, fSmall_.Get(), D2D1::RectF(x0, y0, cx, y1), White((sw ? 0.5f : 0.95f) * a));
-        Text(L"Stopwatch", 9, fSmall_.Get(), D2D1::RectF(cx, y0, x1, y1), White((sw ? 0.95f : 0.5f) * a));
+        const float hx = x0 + cw * std::clamp(s.tmSegPos, 0.f, 2.f);
+        brush_->SetColor(White(0.17f * a));
+        dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(hx + 2.f, y0 + 2.f, hx + cw - 2.f, y1 - 2.f), 9.f, 9.f), brush_.Get());
+        static const wchar_t* names[3] = {L"Timer", L"Stopwatch", L"Focus"};
+        for (int i = 0; i < 3; ++i) {
+            const float on = 1.f - std::min(1.f, std::fabs(s.tmSegPos - (float)i));
+            Text(names[i], (UINT32)wcslen(names[i]), fSmall_.Get(), D2D1::RectF(x0 + cw * i, y0, x0 + cw * (i + 1), y1), White((0.5f + 0.45f * on) * a));
+        }
     }
     // digits; a finished timer pulses once
     if (s.tmText && !s.tmText->empty()) {
@@ -782,7 +1289,7 @@ void Renderer::DrawTimerSlide(const Scene& s, float L, float w, float a) {
     // presets while a timer is idle; progress bar once it runs (or is paused); nothing for the stopwatch
     if (s.tmEditing) {
         Text(L"Type the time, Enter to set", 27, fSmall_.Get(), D2D1::RectF(L, kTmRowY - 10.f, L + w, kTmRowY + 10.f), White(0.5f * a));
-    } else if (!sw && !s.tmStarted && !s.tmRunning) {
+    } else if (s.tmMode == 0 && !s.tmStarted && !s.tmRunning) {
         for (int i = 0; i < 4; ++i) {
             const float x0 = L + TmChipX(w, i), x1 = x0 + kTmChipW, y0 = kTmRowY - kTmChipH * 0.5f, y1 = kTmRowY + kTmChipH * 0.5f;
             const bool on = s.tmPreset == i;
@@ -791,6 +1298,25 @@ void Renderer::DrawTimerSlide(const Scene& s, float L, float w, float a) {
             wchar_t b[8];
             swprintf_s(b, L"%dm", kTmPresets[i]);
             Text(b, (UINT32)wcslen(b), fSmall_.Get(), D2D1::RectF(x0, y0, x1, y1), White((on ? 0.98f : 0.6f) * a));
+        }
+    } else if (s.tmMode == 2) {  // Focus: a thin progress line, then the block name with one dot per round
+        const float x0 = cx - 104.f, x1 = cx + 104.f, by = kTmRowY - 8.f;
+        brush_->SetColor(White(0.12f * a));
+        dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x0, by - 1.5f, x1, by + 1.5f), 1.5f, 1.5f), brush_.Get());
+        brush_->SetColor(White(0.9f * a));
+        dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x0, by - 1.5f, x0 + (x1 - x0) * Clamp01(1.f - s.tmFrac), by + 1.5f), 1.5f, 1.5f), brush_.Get());
+        const wchar_t* lab = s.focusPhase == 0 ? L"Focus" : s.focusPhase == 1 ? L"Break" : L"Long break";
+        Text(lab, (UINT32)wcslen(lab), fSmall_.Get(), D2D1::RectF(cx - 96.f, kTmRowY + 2.f, cx - 6.f, kTmRowY + 20.f), White(0.78f * a));
+        for (int i = 0; i < 4; ++i) {
+            const float dx = cx + 12.f + i * 14.f, dy = kTmRowY + 11.f;
+            const bool done = i < s.focusRound - 1 || (i == s.focusRound - 1 && s.focusPhase != 0), cur = i == s.focusRound - 1 && s.focusPhase == 0;
+            if (done) {
+                brush_->SetColor(White(0.85f * a));
+                dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dx, dy), 3.2f, 3.2f), brush_.Get());
+            } else {
+                brush_->SetColor(White((cur ? 0.95f : 0.30f) * a));
+                dc_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(dx, dy), cur ? 3.6f : 3.f, cur ? 3.6f : 3.f), brush_.Get(), cur ? 1.5f : 1.f);
+            }
         }
     } else if (!sw) {
         const float x0 = cx - 120.f, x1 = cx + 120.f;
@@ -807,11 +1333,13 @@ void Renderer::DrawTimerSlide(const Scene& s, float L, float w, float a) {
         dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x - 30.f, kTmCtlY - 12.f, x + 30.f, kTmCtlY + 12.f), 12.f, 12.f), brush_.Get());
         Text(label, (UINT32)wcslen(label), fSmall_.Get(), D2D1::RectF(x - 30.f, kTmCtlY - 12.f, x + 30.f, kTmCtlY + 12.f), White(0.85f * al));
     };
-    pill(0, L"Reset", a * (canReset ? 1.f : 0.35f));
-    if (!sw) pill(2, L"+1 min", a);
+    pill(0, L"Reset", a * (canReset || s.tmMode == 2 ? 1.f : 0.35f));
+    if (s.tmMode == 0) pill(2, L"+1 min", a);
+    else if (s.tmMode == 2) pill(2, L"Skip", a);
+    if (s.tmRunning) { const float wh[3] = {1.f, 1.f, 1.f}; AccentGlow(cx, kTmCtlY, 30.f, 22.f, wh, 0.10f * a); }  // a quiet halo while it counts
     brush_->SetColor(White(0.95f * a));
-    dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, kTmCtlY), 17.f, 17.f), brush_.Get());
-    DrawIcon(s.tmRunning ? IconKind::Pause : IconKind::Play, cx + (s.tmRunning ? 0.f : 1.f), kTmCtlY, 18.f, D2D1::ColorF(0.06f, 0.06f, 0.07f, a));
+    dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, kTmCtlY), 16.f, 16.f), brush_.Get());
+    DrawIcon(s.tmRunning ? IconKind::Pause : IconKind::Play, cx + (s.tmRunning ? 0.f : 1.f), kTmCtlY, 17.f, D2D1::ColorF(0.06f, 0.06f, 0.07f, a));
 }
 
 static std::wstring FmtTime(int64_t ms) {
@@ -872,6 +1400,18 @@ void Renderer::DrawMusicSlide(const Scene& s, float L, float w, float a) {
             Text(m.artist.c_str(), (UINT32)m.artist.size(), fRow_.Get(), D2D1::RectF(tx0, 46.f + o2, L + pw - 92.f, 72.f + o2), White(0.55f * na));
         dc_->PopAxisAlignedClip();
     }
+    if (s.srcs && s.srcs->size() > 1) {  // the open players: tap one to show it, tap its glyph to play/pause it
+        const int n = (int)std::min<size_t>(3, s.srcs->size());
+        const float wd = MediaSrcW(pw, n);
+        for (int i = 0; i < n; ++i) {
+            const MediaSource& sc = (*s.srcs)[(size_t)i];
+            const float x0 = L + MediaSrcX(pw, n, i), y0 = kMedSrcY, y1 = kMedSrcY + kMedSrcH;
+            brush_->SetColor(White((sc.selected ? 0.17f : 0.07f) * a));
+            dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x0, y0, x0 + wd, y1), 8.5f, 8.5f), brush_.Get());
+            Text(sc.app.c_str(), (UINT32)sc.app.size(), fIdleA_.Get(), D2D1::RectF(x0 + 9.f, y0 + 1.f, x0 + wd - 22.f, y1), White((sc.selected ? 0.95f : 0.6f) * a));
+            DrawIcon(sc.playing ? IconKind::Pause : IconKind::Play, x0 + wd - 12.f, (y0 + y1) * 0.5f, 9.f, White((sc.playing ? 0.95f : 0.7f) * a));
+        }
+    }
     // progress
     const float bx0 = L + MediaBarX0(), bx1 = L + MediaBarX1(pw), by = kMedBarY;
     brush_->SetColor(White(0.16f * a));
@@ -899,11 +1439,19 @@ void Renderer::DrawMusicSlide(const Scene& s, float L, float w, float a) {
     }
     DrawIcon(IconKind::Lyrics, X(0), kMedAuxY, 15.f, White((0.5f + 0.5f * Clamp01(s.lyrA)) * a));
     const bool known = s.mediaVol >= 0.f;
-    DrawIcon((known && s.mediaVol <= 0.01f) ? IconKind::VolumeMute : IconKind::Volume, X(6), kMedAuxY, 15.f,
-             White((known ? (va > 0.5f ? 1.f : 0.6f) : 0.2f) * a));
+    {   // the speaker: waves fold away into the slashed one (and back), with a small squeeze
+        const float mt = Clamp01(s.muteA), sq = 1.f - 0.14f * std::sin(mt * 3.14159265f);
+        const float al = (known ? (va > 0.5f ? 1.f : 0.6f) : 0.2f) * a;
+        DrawIcon(IconKind::Volume, X(6), kMedAuxY, 15.f * sq, White(al * (1.f - mt)));
+        DrawIcon(IconKind::VolumeMute, X(6), kMedAuxY, 15.f * sq, White(al * mt));
+    }
     if (va > 0.01f && known) {
         const float v0 = L + VolTrackX0(pw), v1 = L + VolX1(pw), f = Clamp01(s.mediaVol), ka = a * va;
-        DrawIcon(s.mediaVol <= 0.01f ? IconKind::VolumeMute : IconKind::Volume, L + VolX0(pw) + 10.f, cy, 16.f, White((s.mediaVol <= 0.01f ? 1.f : 0.7f) * ka));  // mute switch, left end
+        {   // mute switch, left end: same fold-away
+            const float mt = Clamp01(s.muteA), sq = 1.f - 0.16f * std::sin(mt * 3.14159265f);
+            DrawIcon(IconKind::Volume, L + VolX0(pw) + 10.f, cy, 16.f * sq, White(0.7f * ka * (1.f - mt)));
+            DrawIcon(IconKind::VolumeMute, L + VolX0(pw) + 10.f, cy, 16.f * sq, White(1.f * ka * mt));
+        }
         brush_->SetColor(White(0.16f * ka));
         dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(v0, cy - 2.5f, v1, cy + 2.5f), 2.5f, 2.5f), brush_.Get());
         brush_->SetColor(White(0.88f * ka));
@@ -917,7 +1465,7 @@ void Renderer::DrawMusicSlide(const Scene& s, float L, float w, float a) {
         const float px0 = L + LyricsX0(pw), px1 = L + LyricsX1(w), pwid = px1 - px0;
         if (pwid > 40.f) {
             brush_->SetColor(White(0.07f * la));
-            dc_->FillRectangle(D2D1::RectF(L + pw + 4.f, 18.f, L + pw + 5.f, kWinH - 40.f), brush_.Get());
+            dc_->FillRectangle(D2D1::RectF(L + pw + 4.f, 18.f, L + pw + 5.f, kExpH - 22.f), brush_.Get());
             D2D1::Matrix3x2F baseXf = D2D1::Matrix3x2F::Identity();
             dc_->GetTransform(&baseXf);
             dc_->PushAxisAlignedClip(D2D1::RectF(px0 - 2.f, 12.f, px1 + 2.f, 140.f), D2D1_ANTIALIAS_MODE_ALIASED);
@@ -1041,12 +1589,14 @@ void Renderer::DrawIcon(IconKind kind, float cx, float cy, float size, D2D1_COLO
     const float sc = size / 24.f;
     D2D1_MATRIX_3X2_F saved;
     dc_->GetTransform(&saved);
+    const float pxs = dpi_ / 96.f;
+    const float strokeW = std::max(kIconStroke * strokeScale, 1.3f / (pxs * sc));  // never thinner than ~1.3 device pixels
     // Move the pivot (ox, oy) to the origin, rotate, scale, then put the icon's centre at (cx, cy).
     dc_->SetTransform(D2D1::Matrix3x2F::Translation(-ox, -oy) * D2D1::Matrix3x2F::Rotation(rot * 57.29578f) *
                       D2D1::Matrix3x2F::Scale(sc, sc) *
                       D2D1::Matrix3x2F::Translation(cx + (ox - 12.f) * sc, cy + (oy - 12.f) * sc) * saved);
     brush_->SetColor(color);
-    dc_->DrawGeometry(iconGeo_[ix].Get(), brush_.Get(), kIconStroke * strokeScale, iconStroke_.Get());
+    dc_->DrawGeometry(iconGeo_[ix].Get(), brush_.Get(), strokeW, iconStroke_.Get());
     dc_->SetTransform(saved);
 }
 

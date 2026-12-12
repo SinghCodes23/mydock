@@ -41,6 +41,19 @@ struct Config {
     bool uiSounds = false;
     bool idleClock = true;   // the idle pill shows HH:MM (digits roll) instead of the name
     bool clock24h = true;
+    int focusWorkMin = 25, focusBreakMin = 5, focusLongMin = 15;  // Focus (pomodoro) lengths
+    int notifPreview = 0;       // banner text: 0 sender + message start, 1 sender only, 2 hidden (just the app logo)
+    bool phoneLinkQuiet = true; // Phone Link's copies only ring the bell while a chat app is in front
+    int mediaStaleMin = 10;   // minutes with everything paused before the Music slide steps aside (0 = never)
+    bool notifListen = true;  // read other apps' notifications (needs the package identity; harmless without)
+    std::vector<std::wstring> searchFolders;   // folders the launcher's file search covers (empty = Desktop, Documents, Downloads, Pictures, Videos, Music)
+    std::vector<std::wstring> EffectiveSearchFolders() const;
+    std::vector<std::wstring> webPrefixes;     // extra/overriding web shortcuts: "g=https://www.google.com/search?q={q}"
+    std::vector<std::wstring> launcherLearn;   // what you typed -> what you launched: "count|night|morning|afternoon|evening|query|target"
+    std::vector<std::wstring> launcherRecent;  // apps and files opened from the launcher, newest first (max 30)
+    std::vector<std::wstring> launcherPins;    // apps pinned to the launcher's start view (shown before the recents)
+    std::vector<std::wstring> notifRules;  // "app name=mute" or "app name=bell" (lowercase app display name)
+    bool gameBoost = true;   // Game mode also switches Windows to Best performance (only while plugged in)
     bool trayIcon = true;    // always-present tray icon: Hide for now, Do Not Disturb, Quit
 
     Config();  // fills defaults (browser list, slide order)

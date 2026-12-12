@@ -59,6 +59,41 @@ std::string IconData(IconKind k) {
         case IconKind::Clear:
             return "M3 6h18 M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2 M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6 "
                    "M10 11v6 M14 11v6";
+        case IconKind::Mic:
+            return RRect(9, 2, 6, 11, 3) + "M5 11a7 7 0 0 0 14 0 M12 18v4 M8.5 22h7";
+        case IconKind::Wifi:
+            return "M2 9a15 15 0 0 1 20 0 M5.5 12.5a10 10 0 0 1 13 0 M9 16a5 5 0 0 1 6 0 M12 19.6v.4";
+        case IconKind::Bluetooth:
+            return "M6.5 7.5l11 9-5.5 4.5V3l5.5 4.5-11 9";
+        case IconKind::Lock:
+            return RRect(5, 11, 14, 10, 2) + "M8 11V7a4 4 0 0 1 8 0v4";
+        case IconKind::Gear:
+            return Circle(12, 12, 3.5f) + "M12 2.5v3 M12 18.5v3 M2.5 12h3 M18.5 12h3 M5.3 5.3l2.1 2.1 M16.6 16.6l2.1 2.1 M18.7 5.3l-2.1 2.1 M7.4 16.6l-2.1 2.1";
+        case IconKind::Gamepad:
+            return RRect(2, 7, 20, 11, 5) + "M7 10.5v4 M5 12.5h4 M15.5 11.6v.4 M18 13.6v.4";
+        case IconKind::Cup:
+            return "M4 9h13v5a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5z M17 10h1.5a2.5 2.5 0 0 1 0 5H17 M8 3v2 M12 3v2";
+        case IconKind::Headphones:
+            return "M4 15v-3a8 8 0 0 1 16 0v3 " + RRect(3, 14, 4, 7, 1.5f) + RRect(17, 14, 4, 7, 1.5f);
+        case IconKind::Bolt:
+            return "M13 2 4 14h7l-1 8 9-12h-7z";
+        case IconKind::Chip:
+            return RRect(6, 6, 12, 12, 2) + "M9 2v4 M15 2v4 M9 18v4 M15 18v4 M2 9h4 M2 15h4 M18 9h4 M18 15h4";
+        case IconKind::Airplane:
+            return "M12 2.5L13.5 4V9L21 13.5V16L13.5 13.5V18.5L15.5 20V21.5L12 20.5L8.5 21.5V20L10.5 18.5V13.5L3 16V13.5L10.5 9V4Z";
+        case IconKind::Hotspot:
+            return "M10.5 12a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0 M8.5 8.5a5 5 0 0 0 0 7 M15.5 8.5a5 5 0 0 1 0 7 M5.5 5.5a9 9 0 0 0 0 13 M18.5 5.5a9 9 0 0 1 0 13";
+        case IconKind::Captions:
+            return RRect(3, 5, 18, 14, 2) + "M7 15h4 M15 15h2 M7 11h2 M13 11h4";
+        case IconKind::Cast:
+            return "M3 8V6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6 M3 12a9 9 0 0 1 9 9 M3 16a5 5 0 0 1 5 5 M3 20h1";
+        case IconKind::Project:
+            return RRect(2, 4, 20, 13, 2) + "M8 21h8 M12 17v4";
+        case IconKind::Moon:
+            return "M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z";
+        case IconKind::Shelf:  // an open tray with a sheet standing in it: "files are held here"
+            return "M3.5 12.5v6a2.5 2.5 0 0 0 2.5 2.5h12a2.5 2.5 0 0 0 2.5-2.5v-6 "
+                   "M7 12.5V5a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v7.5 M10 8h4 M10 11h2.5";
         case IconKind::TrayBox:
             return "M4 14v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5";
         case IconKind::ArrowDown:
@@ -254,7 +289,7 @@ bool IconForSlide(const std::wstring& id, IconKind& out) {
     else if (id == L"controls") out = IconKind::Controls;
     else if (id == L"launcher") out = IconKind::Magnifier;
     else if (id == L"clock") out = IconKind::Clock;
-    else if (id == L"clipboard") out = IconKind::TrayBox;  // the Files slide; the clipboard icon is the panel button
+    else if (id == L"clipboard") out = IconKind::Shelf;  // the Files slide; the clipboard icon is the panel button
     else return false;
     return true;
 }

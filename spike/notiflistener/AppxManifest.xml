@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
-<Package IgnorableNamespaces="uap uap10 rescap"
+<Package IgnorableNamespaces="uap uap3 uap10 rescap"
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
   xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities">
   <Identity Name="mydock.NotifSpike" Publisher="CN=mydock-dev" Version="1.0.0.0" ProcessorArchitecture="neutral" />
@@ -19,7 +20,7 @@
   </Dependencies>
   <Capabilities>
     <rescap:Capability Name="runFullTrust" />
-    <uap:Capability Name="userNotificationListener" />
+    <uap3:Capability Name="userNotificationListener" />
   </Capabilities>
   <Applications>
     <Application Id="NotifSpike" Executable="notiflistener.exe" uap10:TrustLevel="mediumIL" uap10:RuntimeBehavior="win32App">

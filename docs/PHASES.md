@@ -11,7 +11,7 @@ Each phase = one branch = one pull request. Merge only when it builds and passes
 | 2.2 | `feature/clipboard-slide` (several PRs) | PR 1 (structure): clipboard slide, split view, shelf priority, idle badge. Then fading previews, Select, drag thumbnail, images, pin, click-to-paste, right-click menus | PR 1 + PR 2 + clipboard rebuild built |
 | 2.3 | `feature/pill-states` | Idle time, fullscreen mini pill, hide / DND, tray icon, banner queue | Part 1 + part 2 built (clock, tray, hide, DND timers, fullscreen mini bell, PowerPoint hides, copy toast, battery banners); needs a real-build test |
 | 3 | `phase-3-media-audio` | MediaLyrics (GSMTC / Spotify, album art 64x64, equalizer, click-to-redirect, LRCLIB lyrics) + AudioControl (mic mute, live mic dot, output switcher, volume) | Not started |
-| 4 | `phase-4-launcher-clock` | QuickLauncher (Alt+Space) + ClockNotify (timer, stopwatch, pomodoro, Windows / Phone Link notifications) | Not started |
+| 4 | `phase-4-launcher-clock` | QuickLauncher (Alt+Space) + ClockNotify (timer, stopwatch, pomodoro, Windows / Phone Link notifications) | Built, awaiting tests (launcher, timer/focus, notification listener) |
 | 5 | `phase-5-control-app` | `mydock_control.exe`: slide order and toggles, behavior rules, hotkeys, appearance, live config sync | Not started |
 
 ## Definition of done (every phase)

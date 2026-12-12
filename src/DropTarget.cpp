@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "DropTarget.h"
 
 #include <shellapi.h>
@@ -228,7 +229,7 @@ void EdgeStrip::Place(const RECT& m, int dpi, int offsetXDip) {
     const int w = (int)(kStripWidthDip * s + 0.5f);
     const int monW = m.right - m.left;
     const int x = m.left + (monW - w) / 2 + (int)(offsetXDip * s + (offsetXDip < 0 ? -0.5f : 0.5f));
-    SetWindowPos(hwnd_, HWND_TOPMOST, x, m.top, w, 1, SWP_NOACTIVATE);
+    SetWindowPos(hwnd_, HWND_TOPMOST, x, m.top, w, std::max(3, (int)(3 * s + 0.5f)), SWP_NOACTIVATE);  // 3 dip tall: easy to land on, still clear of the tabs
 }
 
 void EdgeStrip::Show(bool show) {

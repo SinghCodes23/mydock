@@ -1,5 +1,8 @@
 // mydock - Phase 1: notch window, spring physics, context guard, edge drop strip.
 #include <windows.h>
+#include <cstdio>
+#include <cstring>
+#include <string>
 
 #include <ole2.h>
 #include <shellscalingapi.h>
@@ -18,6 +21,13 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     // Single instance.
     HANDLE singleton = CreateMutexW(nullptr, TRUE, L"Local\\MyDockSingleton");
     if (!singleton || GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+    {   // remove files older versions left behind (logs); mydock keeps nothing but settings
+        const std::wstring cp = Config::Path();
+        const size_t sl = cp.find_last_of(L'\\');
+        const std::wstring d = sl == std::wstring::npos ? L"" : cp.substr(0, sl + 1);
+        DeleteFileW((d + L"start_log.txt").c_str());
+        DeleteFileW((d + L"control_launch.txt").c_str());
+    }
 
     // OLE (STA) is required for RegisterDragDrop.
     if (FAILED(OleInitialize(nullptr))) return 1;

@@ -28,7 +28,7 @@ enum class DockBtn { None = -1, Zip, Snip, Clear, Select, Pause, Clip };
 // top-left; the pill is horizontally centred inside the (fixed size) window.
 namespace layout {
 inline constexpr float kWinW = 680.f;   // window = largest pill the animation can reach
-inline constexpr float kWinH = 190.f;
+inline constexpr float kWinH = 350.f;
 inline constexpr float kIdleW = 150.f;
 inline constexpr float kIdleH = 34.f;
 inline constexpr float kExpW = 420.f;
@@ -54,11 +54,15 @@ inline float MediaCtlY(int i) { return (i == 0 || i == 6) ? kMedAuxY : kMedCtlY;
 inline float VolX0(float pw) { return MediaCtlX(pw, 1) - 8.f; }  // the volume slider opens over the core row
 inline float VolTrackX0(float pw) { return VolX0(pw) + 34.f; }  // the mute button takes the left end
 inline float VolX1(float pw) { return MediaCtlX(pw, 5) + 8.f; }
+// Source pills (several players): a row under the artist, left of the lyrics/volume icons
+inline constexpr float kMedSrcY = 71.f, kMedSrcH = 17.f, kMedSrcGap = 6.f;
+inline float MediaSrcW(float pw, int n) { return ((pw - 80.f - kMedTextX) - (float)(n - 1) * kMedSrcGap) / (float)n; }
+inline float MediaSrcX(float pw, int n, int i) { return kMedTextX + (float)i * (MediaSrcW(pw, n) + kMedSrcGap); }
 // Timer slide layout (pill-local, w = pill width): mode switch, big digits, presets or progress bar, then controls
-inline constexpr float kTmSegCy = 24.f, kTmSegW = 168.f, kTmSegH = 22.f, kTmDigY0 = 38.f, kTmDigY1 = 84.f, kTmRowY = 97.f, kTmCtlY = 123.f;
+inline constexpr float kTmSegCy = 21.f, kTmSegW = 216.f, kTmSegH = 22.f, kTmDigY0 = 34.f, kTmDigY1 = 80.f, kTmRowY = 94.f, kTmCtlY = 126.f;
 inline constexpr float kTmChipW = 46.f, kTmChipH = 20.f, kTmChipGap = 8.f;
 inline float TmChipX(float w, int i) { return w * 0.5f - (4 * kTmChipW + 3 * kTmChipGap) * 0.5f + (float)i * (kTmChipW + kTmChipGap); }  // left edge
-inline float TmCtlX(float w, int i) { return w * 0.5f + (float)(i - 1) * 88.f; }  // 0 reset, 1 play, 2 +1 min
+inline float TmCtlX(float w, int i) { return w * 0.5f + (float)(i - 1) * 92.f; }  // 0 reset, 1 play, 2 +1 min
 inline constexpr int kTmPresets[4] = {5, 10, 25, 45};
 // Lyrics panel rows (pill-local): x from the player column's edge, vertical centre and row pitch
 inline constexpr float kLyrCy = 74.f, kLyrRow = 25.f;
@@ -70,7 +74,7 @@ inline NavMetrics NavFor(float pillW) {
     float t = (pillW - kCompactW) / (kExpW - kCompactW);
     t = t < 0.f ? 0.f : (t > 1.f ? 1.f : t);
     t = t * t * (3.f - 2.f * t);
-    return {23.f + 5.f * t, 12.f + 3.f * t, 17.f - 2.f * t};
+    return {24.f + 5.f * t, 13.f + 3.5f * t, 17.f - 2.f * t};
 }
 inline constexpr int kTiles = 5;        // visible file tiles
 inline constexpr int kIconDip = 32;
@@ -109,8 +113,8 @@ inline D2D1_RECT_F ClipRowIn(float cx0, float cx1, const std::vector<ClipEntry>&
     return {cx0, y, cx1, y + ClipRowH(c[i])};
 }
 inline D2D1_RECT_F ClipPinIn(const D2D1_RECT_F& r) { const float cy = (r.top + r.bottom) * 0.5f; return {r.right - 24.f, cy - 10.f, r.right - 4.f, cy + 10.f}; }
-inline constexpr float kHdrX = 42.f;  // header text starts here on the shelf slide and in the clipboard panel
-inline D2D1_RECT_F ClipIconBtn() { return {10.f, 10.f, 34.f, 32.f}; }  // top-left of the shelf slide: opens the clipboard panel
+inline constexpr float kHdrX = 66.f;  // header text starts here on the shelf slide and in the clipboard panel
+inline D2D1_RECT_F ClipIconBtn() { return {34.f, 10.f, 58.f, 32.f}; }  // top-left of the shelf slide: opens the clipboard panel
 inline D2D1_RECT_F PauseBtn(float x0) { return {x0 + 74.f, 10.f, x0 + 98.f, 32.f}; }
 inline bool PauseVisible(const DeckRegions& r) { return r.cx1 - r.cx0 > 126.f; }
 inline D2D1_RECT_F BottomBarIn(float sx0, float sx1) { return {sx0, 129.f, sx1, 145.f}; }
@@ -165,11 +169,55 @@ struct DockScene {
 
 // One line of the notification list (the real Windows source arrives in Phase 4).
 struct NotifLine {
-    std::wstring app, title;
+    std::wstring app, title, body;  // body: the message text for the banner preview (may be empty)
     std::wstring target;     // exe path or shell:AppsFolder URI of the source app (click opens it)
     bool read = false;
+    uint32_t winId = 0;
+    long long when = 0;      // time(nullptr) when it arrived ("2m" in the list)      // Windows' id (0 = not from Windows): a dismissal there removes this line
     uint32_t iconKey = 0;    // 0 = no icon
     std::shared_ptr<const std::vector<uint32_t>> icon;  // 32x32 premultiplied BGRA
+};
+
+// ---- launcher layout (pill-local DIP), shared by the renderer and the hit tests ----
+inline constexpr float kNotifRowH = 54.f;  // one row of the notification centre
+constexpr float kNotifTop = 44.f;
+// Control Center slide (pill-local DIPs, shared with the hit test): volume, live numbers, two rows of seven tiles
+constexpr float kCtrlVolY = 38.f, kCtrlStatsY = 60.f, kCtrlTileW = 56.f, kCtrlTileH = 32.f, kCtrlGap = 8.f, kCtrlRowY0 = 76.f, kCtrlRowGap = 5.f, kCtrlVolPad = 62.f;
+constexpr int kCtrlCols = 6, kCtrlTiles = 12;
+inline float CtrlTileX(float w, int col) { return (w - (kCtrlCols * kCtrlTileW + (kCtrlCols - 1) * kCtrlGap)) * 0.5f + (float)col * (kCtrlTileW + kCtrlGap); }
+inline float CtrlTileY(int row) { return kCtrlRowY0 + (float)row * (kCtrlTileH + kCtrlRowGap); }
+constexpr float kCtrlAppY0 = 88.f, kCtrlAppStep = 19.f;
+constexpr float kNotifH = 236.f;  // the pill's height while the list is open
+constexpr float kLnW = 560.f;  // the launcher stretches the notch sideways: a long bar with the list underneath
+inline constexpr float kLnPadX = 16.f, kLnBarY0 = 12.f, kLnBarH = 32.f;
+inline constexpr float kLnRowY0 = 54.f, kLnRowH = 34.f;
+inline constexpr int kLnRowsVis = 7;  // rows shown at once; the list scrolls past them
+inline constexpr float kLnTileW = 84.f, kLnTileY0 = 58.f, kLnTileH = 58.f;
+inline float LnTileX(float w, int i, int n) { return (w - kLnTileW * (float)n) * 0.5f + kLnTileW * (float)i; }
+// the pill's height for what it shows: grows and shrinks with the results
+inline float LnHeight(bool empty, int nRecent, int nRows) {
+    if (empty) return nRecent > 0 ? 128.f : 84.f;
+    return nRows <= 0 ? 100.f : kLnRowY0 + kLnRowH * (float)std::min(nRows, kLnRowsVis) + 12.f;
+}
+
+// One row of the notification centre: a single notification, the head of a stack of the same app's notifications, or a child of an open stack.
+struct CtrlApp { std::wstring name, exe; unsigned mb = 0; };
+struct NRow {
+    size_t ni = 0;      // index into the notification list (the newest of the stack for a head)
+    int kind = 0;       // 0 single, 1 stack head, 2 child of an open stack
+    int count = 1;      // stack head: how many notifications are in the stack
+    bool open = false;  // stack head: expanded
+};
+
+struct LaunchRow {
+    std::wstring title, sub;
+    std::wstring tag;   // small label at the right: App, Folder, File, Setting ...
+    int kind = 0;       // LKind
+    int cmd = 0;
+    int section = 0;    // empty state: 0 = recent app tile, 1 = power chip
+    NotifLine icon;     // apps only
+    std::wstring act;   // the selected row's Tab hint ("Tab for actions") or the chosen action
+    bool actOn = false; // an action is chosen: Enter runs it
 };
 
 struct Scene {
@@ -185,9 +233,25 @@ struct Scene {
     const std::vector<std::wstring>* slideTitles = nullptr;
     const std::vector<std::wstring>* slideIds = nullptr;
     const std::wstring* debugText = nullptr;  // FPS / gesture readout (right-click > Show FPS)
+    float bannerP = 0.f;        // 0..1: the idle pill has grown into the notification card
+    int bannerMode = 0;         // 0 sender + message, 1 sender + app name, 2 logo only
     const NotifLine* logo = nullptr;  // newest unread notification's app logo: idle preview, then the chip beside the bell
     float logoA = 0.f, logoShrink = 0.f;
     float idleExt = 0.f;        // extra idle width (both sides together) while a notification preview shows
+    int batPct = -1;            // battery percent for the home view, -1 = no battery
+    bool batAc = false;
+    bool micro = false;         // browser sliver: draw only the plain black pill, none of the idle content
+    float launchA = 0.f;                          // 0..1: the launcher covering the slide
+    const std::vector<LaunchRow>* launchRows = nullptr;
+    const std::wstring* launchText = nullptr;
+    int launchCaret = 0;
+    float launchSel = 0.f;                        // eased selection (a row index)
+    float launchScroll = 0.f;                     // eased first visible row
+    bool launchEmpty = true;                      // nothing typed yet: recents + power row
+    int launchConfirm = -1;                       // row waiting for a second Enter
+    float launchAge = 10.f;                       // seconds since it opened (stagger)
+    float launchPop = 10.f;                       // seconds since the row set changed
+    float shelfPop = 10.f;      // seconds since a file landed on the shelf (drives the icon's little bounce)
     int shelfCount = 0;         // files staged on the shelf (idle pill shows a tray + count)
     bool dragHot = false;       // a file drag is over the pill / edge strip
     DockScene dock;
@@ -199,21 +263,26 @@ struct Scene {
     bool dnd = false;           // Do Not Disturb: orange ball instead of the corner glow
     float glow = 0.f;           // corner glow strength 0..~0.35
     float bellRot = 0.f;        // bell swing, radians
-    const MediaInfo* media = nullptr;  // now playing (null = nothing: the Music slide is the clock)
+    const MediaInfo* media = nullptr;
+    const std::vector<MediaSource>* srcs = nullptr;  // every open player (pills show when there are two or more)  // now playing (null = nothing: the Music slide is the clock)
     int64_t mediaPosMs = 0;
     const std::vector<LyricLine>* lyrics = nullptr;
     LyricsState lyrState = LyricsState::None;
     float lyrA = 0.f;           // lyrics panel open amount 0..1
     float lyrScroll = 0.f;      // fractional index of the line in the middle
     float tmAlert = -1.f;                 // timer finished: seconds since, -1 = none
+    bool mediaOn = false;                 // a track is active (the plain clock label stays out of the way, also while expanding)
     bool tmActive = false;                // a timer / stopwatch is running or paused mid-way
     bool tmEditing = false;               // typing a time
-    int tmMode = 0;                       // 0 timer, 1 stopwatch
+    int tmMode = 0;                       // 0 timer, 1 stopwatch, 2 focus
+    float tmSegPos = 0.f;                 // eased position of the mode switch's highlight, 0..2
+    int focusPhase = 0, focusRound = 1;   // 0 focus, 1 break, 2 long break; round 1..4
     const std::wstring* tmText = nullptr; // the big digits
     float tmFrac = 0.f;                   // timer: remaining fraction (progress bar)
     bool tmRunning = false, tmStarted = false;
     int tmPreset = -1;                    // index into kTmPresets matching the total, or -1
     float tmDone = 0.f;                   // 1 right at the finish, decaying
+    float muteA = 0.f;          // 0..1 eased: how muted the volume is (drives the icon fold and squeeze)
     float mediaVolA = 0.f;      // volume slider open amount 0..1
     float mediaVol = 1.f;       // 0..1; negative = unknown (button dimmed)
     float acc[3] = {0.f, 0.f, 0.f};  // album colour (0..1 rgb) for glows
@@ -246,6 +315,24 @@ struct Scene {
     float toastAge = 0.f;       // seconds since the toast started
     float notifOpen = 0.f;      // 0..1: the notification list is sliding over the slides
     const std::vector<NotifLine>* notifs = nullptr;
+    const std::vector<NRow>* nrows = nullptr;  // what the notification centre shows (stacks, singles)
+    float sysVol = -1.f;        // Control Center: speakers 0..1 (-1 = none)
+    bool sysMuted = false;
+    int micMuted = -1;          // -1 no microphone, 0 live, 1 muted
+    unsigned ctrlOn = 0;        // bit per tile: switched on
+    int hotspot = 0;             // -1 = this PC cannot share its connection
+    float brightness = -1.f;     // laptop screen 0..1 (-1: no controllable screen: the CPU / RAM strip shows instead)
+    int battPct = -1;            // -1 = no battery
+    bool battCharging = false;
+    int powerMode = -1;          // 0 efficiency, 1 balanced, 2 better, 3 best (-1 unsupported)
+    int cpuPct = 0, ramPct = 0;
+    float ctrlPanelA = 0.f;     // 0 tiles .. 1 the "apps using memory" list
+    const std::vector<CtrlApp>* ctrlApps = nullptr;
+    int ctrlConfirm = -1;       // app row waiting for a second tap to close
+    int ctrlHover = -1;         // 0..13 a tile, 100 slider, 101 speaker, 102 numbers, 200+ an app's Close
+    int notifHover = -1;        // row under the cursor (its dismiss / quiet buttons show)
+    int notifHoverPart = 0;     // 0 body, 1 dismiss, 2 quiet
+    long long nowTime = 0;      // time(nullptr), for "2m ago"
     float notifScroll = 0.f;    // first visible row (fractional)
 };
 
@@ -271,6 +358,7 @@ private:
     bool EnsureGlow();
     void AccentGlow(float cx, float cy, float rx, float ry, const float* c, float alpha);
     void DrawTimerSlide(const Scene& s, float L, float w, float a);
+    void DrawControlsSlide(const Scene& s, float L, float w, float a);
     void IdleLyricLine(const std::wstring& t, float x0, float x1, float h, float yOff, float a);
     void EnsureArt(const MediaInfo& m);
     void DrawVinyl(const MediaInfo& m, float cx, float cy, float R, float deg, float a, float swap = 1.f);
@@ -289,7 +377,11 @@ private:
     ID2D1Bitmap1* ClipThumb(const ClipEntry& e);
     void PruneClipThumbs(const std::vector<ClipEntry>& clips);
     void EdgeFadeV(float x0, float x1, float y0, float y1, bool toBottom, float a);
+    void DrawNotifList(const Scene& s, float x0, float w, float h, float expAll);
+    void DrawBannerText(const NotifLine& n, int mode, float w, float h, float alpha);
     void DrawAppIcon(const NotifLine& n, float cx, float cy, float size, float alpha);
+    void DrawLauncher(const Scene& s, float x0, float w, float h);
+    float TextW(IDWriteTextFormat* f, const wchar_t* t, UINT32 n);
     void PruneIcons(const std::vector<ShelfItem>& items);
 
     template <class T> using Ptr = Microsoft::WRL::ComPtr<T>;
@@ -300,6 +392,7 @@ private:
     Ptr<ID3D11Device> d3d_;
     Ptr<IDXGISwapChain1> swap_;
     Ptr<ID2D1Factory1> d2dFactory_;
+    Ptr<ID2D1RoundedRectangleGeometry> pillGeo_;  // the pill outline in pill-local coordinates (clips glows)
     Ptr<ID2D1Device> d2dDevice_;
     Ptr<ID2D1DeviceContext> dc_;
     Ptr<IDCompositionDesktopDevice> dcomp_;

@@ -55,7 +55,6 @@ private:
     HWND fg_ = nullptr;
 
     // config snapshot
-    bool browserClickThrough_ = true;
     bool gameDormantMode_ = true;
     std::vector<std::wstring> browsers_, media_, games_;
 };

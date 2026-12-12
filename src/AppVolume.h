@@ -16,6 +16,12 @@ struct MicInfo { bool present = false, inUse = false, muted = false; };
 MicInfo MicQuery();
 bool MicToggleMute();
 
+// The default speakers (Control Center slide): level 0..1 and mute. Only called while that slide is on screen.
+struct SysVol { bool ok = false; float level = 0.f; bool muted = false; };
+SysVol SysVolumeGet();
+bool SysVolumeSet(float level);
+bool SysMuteToggle();
+
 // Live output level (peak, 0..1) of the playing app, for the idle pill's bars. Read a few times a second
 // only while that pill is visible; Open() again if the app's audio session was recreated.
 class AppMeter {
