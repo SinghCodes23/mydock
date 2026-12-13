@@ -204,3 +204,4 @@ Steps are in the chat and in spike/notiflistener/README.md.
 92. Home > "Look for updates once a week" off: no automatic check. On: a check runs ~30 s after start, at most once per week.
 93. Publish a release with a higher tag (e.g. v1.0.1): the tray menu shows "Download mydock v1.0.1" and a toast appears.
 94. Toggle things in the Control Center slide (Wi-Fi, Bluetooth, hotspot, Game mode...) and also with music playing: the message that appears is never cut off.
+95. Set Windows scale to 125 %, 150 %, 175 % (restart mydock each time): the idle pill and the open dock are centred on the screen, with text and icons as big (relative to Windows) as at 100 %. Clicks land on the right buttons.

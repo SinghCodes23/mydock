@@ -7,7 +7,7 @@ Build: install Inno Setup and the Windows SDK, open an x64 Developer PowerShell 
 
     powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1 -PfxPath "C:\path\to\your.pfx"
 
-The result is `installer\output\mydock-setup-1.0.0.exe`.
+The result is `installer\output\mydock-setup-1.1.0.exe`.
 
 ## Keeping the .pfx private
 - It is only read from where you keep it. The script never copies it, and it is not in the installer.

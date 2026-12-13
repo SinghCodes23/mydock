@@ -1,3 +1,7 @@
+## Round 35: the notch at 125 % / 150 % / 175 % screen scale
+
+Found from your screenshots: the notch window was the right (bigger) size, but its drawing was not scaled, so the pill and its text were drawn at 100 % size and ended up left of centre and too small. The drawing is now scaled to the screen's DPI, so the notch looks the same size relative to Windows at any scale and sits centred.
+
 ## Round 34b: feedback messages fit
 
 The little message pill (for example "Bluetooth on", "Do Not Disturb off", "Converting to PDF...") now measures its text and grows until the whole message is visible, up to a sensible maximum, also over the music pill. Before, it grew by a fixed amount and longer messages were cut off.

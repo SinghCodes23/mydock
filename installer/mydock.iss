@@ -1,7 +1,7 @@
 ; mydock installer (Inno Setup 6). Build it with installer\build-installer.ps1 (it builds, signs and packs).
 ; Installs for the current user only: no administrator prompt, nothing outside your own profile.
 #define AppName "mydock"
-#define AppVersion "1.0.0"
+#define AppVersion "1.1.0"
 #ifndef BuildDir
   #define BuildDir "..\out\build\x64-Release"
 #endif
