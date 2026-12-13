@@ -182,14 +182,21 @@ void Renderer::Text(const wchar_t* t, UINT32 n, IDWriteTextFormat* f, const D2D1
 }
 
 void Renderer::Draw(const Scene& s) {
-    if (s.micro) {  // the thin sliver in a browser: nothing but a plain black pill
+    // The thin browser pill is a plain black pill with a light along its bottom edge. The same drawing also covers the first
+    // moments of opening (and the last of closing): music, clock and icons only fade in once the pill is tall enough to hold
+    // them, so a half-grown pill never flashes a squashed music slide.
+    constexpr float kPlainBelow = 12.f, kContentFull = 27.f;
+    if (s.micro || s.pillH < kPlainBelow) {
         const float mh = std::max(s.pillH, 2.f), mw = s.pillW;
         const float mx0 = (kWinW - mw) * 0.5f, mr = std::min(mh, 6.f);
         brush_->SetColor(D2D1::ColorF(0.039f, 0.039f, 0.043f, 1.f));
         dc_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(mx0, -mr, mx0 + mw, mh), mr, mr), brush_.Get());
+        DrawSliverGlow(s, mx0, mw, mh, mr, 1.f);
         return;
     }
-    const float h = std::max(s.pillH, 20.f);
+    const float contentK = Clamp01((s.pillH - kPlainBelow) / (kContentFull - kPlainBelow));  // 0 = still a sliver, 1 = full pill
+    bool contentLayer = false;
+    const float h = s.pillH;
     const float w = s.pillW;
     const float pxScale = dpi_ / 96.f;
     const float rawX0 = (kWinW - w) * 0.5f;
@@ -248,6 +255,17 @@ void Renderer::Draw(const Scene& s) {
     brush_->SetColor(White(s.dragHot ? 0.38f : 0.12f));
     dc_->DrawRoundedRectangle(inner, brush_.Get(), 1.f);
 
+    if (contentK < 0.999f) {  // leaving / entering the sliver: its light hands over to the pill's own content
+        dc_->SetTransform(D2D1::Matrix3x2F::Identity());
+        DrawSliverGlow(s, x0, w, h, r, 1.f - contentK);
+        Ptr<ID2D1RoundedRectangleGeometry> own;
+        if (d2dFactory_ && SUCCEEDED(d2dFactory_->CreateRoundedRectangleGeometry(rr, &own)))
+            dc_->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), own.Get(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(),
+                                                   contentK * contentK * (3.f - 2.f * contentK)), nullptr);  // smoothstep
+        else
+            dc_->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), contentK), nullptr);
+        contentLayer = true;
+    }
     // Content is laid out in pill-local coordinates.
     dc_->SetTransform(D2D1::Matrix3x2F::Translation(x0, 0));
     pillGeo_.Reset();  // soft lights are clipped to the pill's own outline so none can spill past the rounded corners
@@ -676,6 +694,7 @@ void Renderer::Draw(const Scene& s) {
             dc_->PopLayer();
         }
     }
+    if (contentLayer) dc_->PopLayer();
 }
 
 
@@ -1013,6 +1032,47 @@ void Renderer::AccentGlow(float cx, float cy, float rx, float ry, const float* c
     if (pillGeo_) dc_->PushLayer(D2D1::LayerParameters1(D2D1::RectF(cx - rx, cy - ry, cx + rx, cy + ry), pillGeo_.Get()), nullptr);
     dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rx, ry), rb.Get());
     if (pillGeo_) dc_->PopLayer();
+}
+
+// The light of the thin pill: album colour while music plays, a pale rim when nothing does (so the pill still shows on a dark page),
+// the notification light on top when something is unread. Everything stays inside the pill's own box, so it never covers browser tabs.
+void Renderer::DrawSliverGlow(const Scene& s, float x0, float w, float h, float r, float strength) {
+    if (strength <= 0.01f || w < 8.f || !dc_ || !brush_) return;
+    const float m = Clamp01(s.accA);                    // eased: 0 nothing playing .. 1 music with an album colour
+    const float n = s.dnd ? 0.f : Clamp01(s.glow);      // unread notification light (silent under Do Not Disturb)
+    float c[3] = {1.f, 1.f, 1.f};                       // white by default
+    for (int i = 0; i < 3; ++i) c[i] += (s.acc[i] - c[i]) * m;
+    const float warm[3] = {1.f, 0.54f, 0.17f};          // the notification light's own colour, when there is no album to borrow
+    for (int i = 0; i < 3; ++i) c[i] += (warm[i] - c[i]) * n * (1.f - m);
+    float a = 0.50f + 0.28f * m + 0.30f * n;            // music glows a little more than the bare rim, a notification the most
+    const float t = s.sinceTrack;                       // a new song: the light swells and settles
+    if (m > 0.05f && t < 1.4f) a += 0.35f * m * std::exp(-t * 3.2f);
+    a = std::min(a, 1.f) * Clamp01(strength);
+    const float cx = x0 + w * 0.5f, by = h;
+    const float rx = w * (0.58f + 0.12f * n + (t < 1.4f ? 0.25f * std::exp(-t * 3.f) * m : 0.f)), ry = std::max(h * 1.7f, 6.f);
+    const D2D1_ROUNDED_RECT pill = D2D1::RoundedRect(D2D1::RectF(x0, -r, x0 + w, h), r, r);
+    Ptr<ID2D1RoundedRectangleGeometry> clip;
+    const bool clipped = d2dFactory_ && SUCCEEDED(d2dFactory_->CreateRoundedRectangleGeometry(pill, &clip));
+    if (clipped) dc_->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), clip.Get()), nullptr);
+    {   // soft bloom rising from the bottom edge
+        const D2D1_GRADIENT_STOP st[3] = {{0.f, D2D1::ColorF(c[0], c[1], c[2], 0.85f * a)}, {0.5f, D2D1::ColorF(c[0], c[1], c[2], 0.30f * a)},
+                                          {1.f, D2D1::ColorF(c[0], c[1], c[2], 0.f)}};
+        Ptr<ID2D1GradientStopCollection> coll;
+        Ptr<ID2D1RadialGradientBrush> gb;
+        if (SUCCEEDED(dc_->CreateGradientStopCollection(st, 3, &coll)) &&
+            SUCCEEDED(dc_->CreateRadialGradientBrush(D2D1::RadialGradientBrushProperties(D2D1::Point2F(cx, by), D2D1::Point2F(0.f, 0.f), rx, ry), coll.Get(), &gb)))
+            dc_->FillRectangle(D2D1::RectF(x0, -r, x0 + w, h), gb.Get());
+    }
+    {   // a fine bright rim along the very edge, fading out towards both ends
+        const D2D1_GRADIENT_STOP st[3] = {{0.f, D2D1::ColorF(c[0], c[1], c[2], 0.f)}, {0.5f, D2D1::ColorF(c[0], c[1], c[2], std::min(1.f, 1.1f * a))},
+                                          {1.f, D2D1::ColorF(c[0], c[1], c[2], 0.f)}};
+        Ptr<ID2D1GradientStopCollection> coll;
+        Ptr<ID2D1LinearGradientBrush> lb;
+        if (SUCCEEDED(dc_->CreateGradientStopCollection(st, 3, &coll)) &&
+            SUCCEEDED(dc_->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(D2D1::Point2F(x0, 0.f), D2D1::Point2F(x0 + w, 0.f)), coll.Get(), &lb)))
+            dc_->FillRectangle(D2D1::RectF(x0, std::max(by - 1.3f, 0.f), x0 + w, by), lb.Get());
+    }
+    if (clipped) dc_->PopLayer();
 }
 
 float Renderer::MeasureToast(const std::wstring& t) {

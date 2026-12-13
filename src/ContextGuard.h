@@ -53,6 +53,8 @@ private:
     HWINEVENTHOOK locHook_ = nullptr;
     UINT_PTR timer_ = 0;
     HWND fg_ = nullptr;
+    HWND coverWnd_ = nullptr;      // an unlisted fullscreen-sized window we are waiting to confirm
+    ULONGLONG coverSince_ = 0;
 
     // config snapshot
     bool gameDormantMode_ = true;

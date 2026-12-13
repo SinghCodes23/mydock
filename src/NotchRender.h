@@ -378,6 +378,7 @@ private:
     ID2D1Bitmap1* ClipThumb(const ClipEntry& e);
     void PruneClipThumbs(const std::vector<ClipEntry>& clips);
     void EdgeFadeV(float x0, float x1, float y0, float y1, bool toBottom, float a);
+    void DrawSliverGlow(const Scene& s, float x0, float w, float h, float r, float strength);  // light along the bottom edge of the thin browser pill
     void DrawNotifList(const Scene& s, float x0, float w, float h, float expAll);
     void DrawBannerText(const NotifLine& n, int mode, float w, float h, float alpha);
     void DrawAppIcon(const NotifLine& n, float cx, float cy, float size, float alpha);

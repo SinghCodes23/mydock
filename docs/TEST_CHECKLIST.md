@@ -205,3 +205,13 @@ Steps are in the chat and in spike/notiflistener/README.md.
 93. Publish a release with a higher tag (e.g. v1.0.1): the tray menu shows "Download mydock v1.0.1" and a toast appears.
 94. Toggle things in the Control Center slide (Wi-Fi, Bluetooth, hotspot, Game mode...) and also with music playing: the message that appears is never cut off.
 95. Set Windows scale to 125 %, 150 %, 175 % (restart mydock each time): the idle pill and the open dock are centred on the screen, with text and icons as big (relative to Windows) as at 100 %. Clicks land on the right buttons.
+
+96. Open a browser (sliver mode) with nothing playing: a pale white rim glows along the bottom of the thin pill, visible on a dark page.
+97. Play music in the browser state: the glow turns to the album colour; skip a track: it swells briefly and settles. Pause: it eases back to white.
+98. Get a notification while in the sliver: warm light (album colour if music plays). With Do Not Disturb on: no notification light.
+99. Hover to open the pill from the sliver, and move away to close it, many times, with music playing: no squashed music slide flashes; content fades in/out smoothly.
+100. Clicking browser tabs right under the sliver still works.
+101. In a browser (thin pill), press Alt+Space: the launcher opens straight away from a normal-sized pill; the pill never disappears first.
+102. Open Windows Settings (also maximised), File Explorer maximised, and switch between them quickly: the pill stays visible.
+103. A real fullscreen game or F11 video still hides the pill / shows the mini pill as before.
+104. In a browser: Alt+Space, then Alt+Space again (also Esc, and launching an app): the notch folds back to the thin browser pill every time.

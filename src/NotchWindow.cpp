@@ -510,6 +510,13 @@ void NotchWindow::Expand() {
         chipT0_ = NowSec();
         SetTimer(hwnd_, IDT_CHIP, (UINT)(kChipSec * 1000) + 60, nullptr);
     }
+    // Opening from the thin browser pill (hover, click, Alt+Space): start growing from a normal idle pill, not from a 5 px sliver,
+    // so it appears at once instead of creeping out of nothing.
+    if (guard_.mode == ContextMode::BrowserClickThrough) {
+        if (sw_.x < IdleWidth()) sw_.x = IdleWidth();
+        if (sh_.x < kIdleH) sh_.x = kIdleH;
+        sw_.v = std::max(sw_.v, 0.f); sh_.v = std::max(sh_.v, 0.f);
+    }
     expanded_ = true;
     if (MediaActive() && !volDrag_) RefreshVolume();  // the player's volume may have changed since we last looked
     UpdateClock(false);
@@ -580,7 +587,7 @@ void NotchWindow::Retarget() {
     if (hiding_) { tw = IdleWidth() * 0.7f; th = kIdleH * 0.45f; }  // tuck away while fading
     microNow_ = MicroNow();
     if (!microNow_) { microGrown_ = false; microDwell_ = false; KillTimer(hwnd_, IDT_MICRO); }
-    else { tw = microGrown_ ? 112.f : 60.f; th = microGrown_ ? 9.f : 4.f; }  // a browser is in front: just a sliver on the top edge
+    else { tw = microGrown_ ? 112.f : 60.f; th = microGrown_ ? 9.f : 5.f; }  // a browser is in front: just a sliver on the top edge
     sext_.t = ext;
     if (!expanded_ && pull_ > 0.f) {
         th += pull_;
@@ -4506,7 +4513,7 @@ float NotchWindow::BellSwing() const {
 
 bool NotchWindow::NotifBusy() const {
     return ClockBusy() || toastWide_ != ToastWanted() || (toastWide_ && NowSec() - toastT0_ < toastDur_ + 0.05f) || (unread_ > 0 && (NotifAge() < 0.5f || (NotifAge() > kPreviewSec - 0.3f && NotifAge() < kPreviewSec + 0.1f))) || bannerWide_ != BannerWanted() ||
-           std::fabs((ChipWanted() ? 1.f : 0.f) - chipA_) > 0.002f || std::fabs((notifOpen_ ? 1.f : 0.f) - notifOpenAnim_) > 0.002f || std::fabs(((ctrlPanel_ && expanded_) ? 1.f : 0.f) - ctrlPanelA_) > 0.002f || std::fabs((clipOpen_ ? 1.f : 0.f) - clipOpenAnim_) > 0.002f || std::fabs((volOpen_ ? 1.f : 0.f) - volAnim_) > 0.002f || std::fabs((lyricsOpen_ ? 1.f : 0.f) - lyrAnim_) > 0.002f || std::fabs(((MediaActive() && mi_.accent != 0) ? 1.f : 0.f) - accA_) > 0.003f || AccentBusy() || (volume_ >= 0.f && (std::fabs(volume_ - volShown_) > 0.004f || std::fabs((volume_ <= 0.01f ? 1.f : 0.f) - muteA_) > 0.01f)) || NowSec() - tmDoneT_ < 2.f || NowSec() - shelfPopT_ < 0.7f || std::fabs((float)tmMode_ - tmSegPos_) > 0.004f || std::fabs((launchOpen_ ? 1.f : 0.f) - launchA_) > 0.004f || std::fabs(launchSel_ - launchSelPos_) > 0.004f || std::fabs(LauncherScrollWant() - launchScrollPos_) > 0.004f || NowSec() - launchPopT_ < 0.5 || tmAlert_ || ((MusicIdle() || expanded_) && (NowSec() - trackT_ < 1.2f || NowSec() - artSwapT_ < 1.f || NowSec() - lyrChangeT_ < 1.f)) || (lyricsOpen_ && std::fabs((float)lyrIdx_ - lyrScroll_) > 0.003f) || std::fabs(notifScrollT_ - notifScroll_) > 0.002f ||
+           std::fabs((ChipWanted() ? 1.f : 0.f) - chipA_) > 0.002f || std::fabs((notifOpen_ ? 1.f : 0.f) - notifOpenAnim_) > 0.002f || std::fabs(((ctrlPanel_ && expanded_) ? 1.f : 0.f) - ctrlPanelA_) > 0.002f || std::fabs((clipOpen_ ? 1.f : 0.f) - clipOpenAnim_) > 0.002f || std::fabs((volOpen_ ? 1.f : 0.f) - volAnim_) > 0.002f || std::fabs((lyricsOpen_ ? 1.f : 0.f) - lyrAnim_) > 0.002f || std::fabs(((MediaActive() && mi_.accent != 0) ? 1.f : 0.f) - accA_) > 0.003f || AccentBusy() || (volume_ >= 0.f && (std::fabs(volume_ - volShown_) > 0.004f || std::fabs((volume_ <= 0.01f ? 1.f : 0.f) - muteA_) > 0.01f)) || NowSec() - tmDoneT_ < 2.f || NowSec() - shelfPopT_ < 0.7f || std::fabs((float)tmMode_ - tmSegPos_) > 0.004f || std::fabs((launchOpen_ ? 1.f : 0.f) - launchA_) > 0.004f || std::fabs(launchSel_ - launchSelPos_) > 0.004f || std::fabs(LauncherScrollWant() - launchScrollPos_) > 0.004f || NowSec() - launchPopT_ < 0.5 || tmAlert_ || ((MusicIdle() || expanded_ || microNow_) && (NowSec() - trackT_ < 1.4f || NowSec() - artSwapT_ < 1.5f || NowSec() - lyrChangeT_ < 1.f)) || (lyricsOpen_ && std::fabs((float)lyrIdx_ - lyrScroll_) > 0.003f) || std::fabs(notifScrollT_ - notifScroll_) > 0.002f ||
            std::fabs(GlowTarget() - glow_) >= 0.002f || (unread_ > 0 && NotifAge() <= 3.5f);
 }
 
@@ -4571,6 +4578,7 @@ bool NotchWindow::StepDrop(float dt) {
 
 bool NotchWindow::StepNotif(float dt) {
     SyncBanner();
+    bool retargetAfterLauncher = false;
     {
         const float to = ChipWanted() ? 1.f : 0.f;
         chipA_ += (to - chipA_) * (1.f - std::exp(-dt / 0.10f));
@@ -4610,8 +4618,11 @@ bool NotchWindow::StepNotif(float dt) {
         }
         {   // the launcher: the cover fades in/out, the highlight and the list glide
             const float lt2 = launchOpen_ ? 1.f : 0.f;
+            const float launchBefore = launchA_;
             launchA_ += (lt2 - launchA_) * (1.f - std::exp(-dt / (launchOpen_ ? 0.075f : 0.06f)));
             if (std::fabs(lt2 - launchA_) < 0.004f) launchA_ = lt2;
+            // the launcher has finished fading out: the browser's thin pill was held back until now (MicroNow waits for launchA_ = 0)
+            if (launchBefore > 0.f && launchA_ <= 0.f && !launchOpen_) retargetAfterLauncher = true;
             launchSelPos_ += (launchSel_ - launchSelPos_) * (1.f - std::exp(-dt / 0.055f));
             if (std::fabs(launchSel_ - launchSelPos_) < 0.004f) launchSelPos_ = launchSel_;
             const float want = LauncherScrollWant();
@@ -4637,6 +4648,7 @@ bool NotchWindow::StepNotif(float dt) {
     const float target = GlowTarget();
     glow_ += (target - glow_) * (1.f - std::exp(-dt / 0.10f));
     if (std::fabs(target - glow_) < 0.002f) glow_ = target;
+    if (retargetAfterLauncher) Retarget();  // back to the thin browser pill (or whatever the context now wants)
     return NotifBusy();
 }
 
