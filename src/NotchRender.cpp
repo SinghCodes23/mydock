@@ -163,6 +163,7 @@ bool Renderer::Render(const Scene& s) {
     if (FAILED(dc_->CreateBitmapFromDxgiSurface(surf.Get(), &bp, &bmp))) { Release(); return false; }
 
     dc_->SetTarget(bmp.Get());
+    dc_->SetDpi(dpi_, dpi_);  // 1 DIP = dpi/96 pixels: without this, on a 125 % / 150 % screen the pill drew at 100 % size inside the bigger window
     dc_->BeginDraw();
     dc_->Clear(D2D1::ColorF(0, 0, 0, 0));
     Draw(s);
@@ -1012,6 +1013,15 @@ void Renderer::AccentGlow(float cx, float cy, float rx, float ry, const float* c
     if (pillGeo_) dc_->PushLayer(D2D1::LayerParameters1(D2D1::RectF(cx - rx, cy - ry, cx + rx, cy + ry), pillGeo_.Get()), nullptr);
     dc_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rx, ry), rb.Get());
     if (pillGeo_) dc_->PopLayer();
+}
+
+float Renderer::MeasureToast(const std::wstring& t) {
+    if (t.empty() || !dw_ || !fLabel_) return 0.f;
+    Ptr<IDWriteTextLayout> lay;
+    DWRITE_TEXT_METRICS tm{};
+    if (SUCCEEDED(dw_->CreateTextLayout(t.c_str(), (UINT32)t.size(), fLabel_.Get(), 2000.f, 30.f, &lay)) && SUCCEEDED(lay->GetMetrics(&tm)))
+        return tm.widthIncludingTrailingWhitespace;
+    return 0.f;
 }
 
 // One lyric line in the idle pill: a single line if it fits, otherwise split in two halves at the space nearest the middle.

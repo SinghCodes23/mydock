@@ -1,9 +1,9 @@
 # Installer
 
-`mydock.iss` is an Inno Setup 6 script: per-user install (no admin prompt), Start Menu shortcuts, an optional
+`mydock.iss` is an Inno Setup script: per-user install (no admin prompt), Start Menu shortcuts, an optional
 "start with Windows" task (on by default), clean uninstall (also removes `%AppData%\mydock`).
 
-Build: install Inno Setup 6 and the Windows SDK, open an x64 Developer PowerShell in the repo root, then
+Build: install Inno Setup and the Windows SDK, open an x64 Developer PowerShell in the repo root, then
 
     powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1 -PfxPath "C:\path\to\your.pfx"
 
@@ -15,5 +15,5 @@ The result is `installer\output\mydock-setup-1.0.0.exe`.
 - For a GitHub release, upload **only** `mydock-setup-*.exe` from `installer\output`.
 
 ## Easiest way
-Double-click `Build installer.bat` (needs Visual Studio C++ tools, Windows SDK and Inno Setup 6 installed). It asks you to pick your .pfx
+Double-click `Build installer.bat` (needs Visual Studio C++ tools, Windows SDK and Inno Setup installed). It asks you to pick your .pfx
 in a normal file dialog (Cancel = unsigned) and then the password. People who download the result just double-click it.

@@ -339,6 +339,9 @@ bool Config::Load() {
     ReadBool(root, "clock24h", c.clock24h);
     ReadBool(root, "trayIcon", c.trayIcon);
     ReadBool(root, "gameBoost", c.gameBoost);
+    ReadBool(root, "updateCheck", c.updateCheck);
+    ReadInt(root, "lastUpdateDay", c.lastUpdateDay, 0, 1000000);
+    ReadStr(root, "updateSeen", c.updateSeen);
 
     if (auto* sl = root.Get("slides"); sl && sl->t == JVal::Arr) {
         std::vector<SlideEntry> out;
@@ -411,6 +414,9 @@ bool Config::Save() const {
     j += std::string("  \"clock24h\": ") + B(clock24h) + ",\n";
     j += std::string("  \"trayIcon\": ") + B(trayIcon) + ",\n";
     j += std::string("  \"gameBoost\": ") + B(gameBoost) + ",\n";
+    j += std::string("  \"updateCheck\": ") + B(updateCheck) + ",\n";
+    j += "  \"lastUpdateDay\": " + std::to_string(lastUpdateDay) + ",\n";
+    j += "  \"updateSeen\": " + Esc(updateSeen) + ",\n";
     j += std::string("  \"uiSounds\": ") + B(uiSounds) + "\n}\n";
 
     std::wstring tmp = path + L".tmp";

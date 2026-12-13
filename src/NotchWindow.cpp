@@ -1,4 +1,6 @@
 #include "NotchWindow.h"
+#include "Update.h"
+#include "Version.h"
 
 #include "AppLaunch.h"
 #include "AppVolume.h"
@@ -51,6 +53,8 @@ constexpr UINT_PTR IDT_NOTIFRESTART = 18;  // re-subscribe to notifications a fe
 constexpr UINT_PTR IDT_LAUNCHCONF = 16;  // a pending "press Enter again" runs out
 constexpr UINT WM_FILEHITS = WM_APP + 25;  // file search answered
 constexpr UINT WM_QUIT_APP = WM_APP + 32;  // the settings app asks mydock to quit (same as the tray's Quit)
+constexpr UINT WM_UPDATE = WM_APP + 33;  // the weekly check answered (wparam 1 ok, lparam = new std::wstring* newest tag)
+constexpr UINT_PTR IDT_UPDATE = 23;      // one quiet check a while after start-up
 constexpr UINT WM_CURRENCY = WM_APP + 31;  // a currency rate arrived (wparam 1 ok, lparam = new std::wstring*: result line or reason)
 constexpr UINT WM_CONVERT = WM_APP + 30;  // a file conversion finished (wparam 1 ok, lparam = new std::wstring*: output path or reason)
 constexpr UINT WM_BRIGHT = WM_APP + 29;  // brightness worker answered (wparam = percent + 1, 0 = no controllable screen)
@@ -161,6 +165,7 @@ bool NotchWindow::Create(HINSTANCE hi, const Config& cfg) {
 
     if (cfg_.notifListen) notifListener_.Start(hwnd_, WM_NOTIF);
     launcher_.StartIndex(hwnd_, WM_LAUNCHIDX);  // a short background scan of Start-menu apps and recent files
+    if (cfg_.updateCheck) SetTimer(hwnd_, IDT_UPDATE, 30000, nullptr);  // 30 s after start: never slows start-up
     ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
     RenderNow();
     return true;
@@ -204,7 +209,10 @@ void NotchWindow::Destroy() {
 }
 
 void NotchWindow::ApplyConfig(const Config& cfg) {
+    const int lastDay = cfg_.lastUpdateDay;  // the settings app knows nothing newer about the update check
+    const std::wstring seen = cfg_.updateSeen;
     cfg_ = cfg;
+    if (lastDay > cfg_.lastUpdateDay) { cfg_.lastUpdateDay = lastDay; cfg_.updateSeen = seen; }
     RebuildSlides();
     if (!hwnd_) return;
     shelf_.SetExcludeExes(cfg_.clipExcludeExes);
@@ -562,7 +570,10 @@ float NotchWindow::TargetOpacity() const {
 void NotchWindow::Retarget() {
     SyncLyricsOpen();  // the lyrics panel exists only while expanded on the Music slide with media
     const bool card = !expanded_ && bannerWide_ && BannerCard();
-    const float ext = expanded_ ? 0.f : card ? std::max(2.f * kBannerExt, kBannerCardW - IdleWidth()) : bannerWide_ ? 2.f * kBannerExt : (toastWide_ && !MusicIdle()) ? 2.f * kToastExt : 0.f;  // over the music pill a toast stays inside its width
+    float toastNeed = 0.f;  // the pill grows until the whole message fits: icon + text + a little air (+ the bell's corner)
+    if (!expanded_ && toastWide_ && toastKind_ == 0) toastNeed = std::min(36.f + rend_.MeasureToast(toastText_) + 22.f + (unread_ > 0 ? 20.f : 0.f), 420.f);
+    const float ext = expanded_ ? 0.f : card ? std::max(2.f * kBannerExt, kBannerCardW - IdleWidth()) : bannerWide_ ? 2.f * kBannerExt
+                    : toastWide_ ? std::max(MusicIdle() ? 0.f : 2.f * kToastExt, toastNeed - IdleWidth()) : 0.f;  // over the music pill a short toast stays inside its width
     float tw = expanded_ ? ExpandedW() : IdleWidth() + ext;
     miniHold_ = MiniWanted() || (miniHold_ && guard_.mode == ContextMode::FullscreenVideo && !expanded_ && sop_.x > 0.03f);
     float th = expanded_ ? ExpandedH() : card ? BannerCardH() : (MiniShown() ? 28.f : kIdleH);
@@ -3268,7 +3279,19 @@ void NotchWindow::OnWheel(int delta, bool horizontal, bool shift) {
         return;
     }
 
-    const bool shelfScrollable = InputDockReady() && view_ == 2 && ShelfMaxPx(2) > 0.5f;
+    // the shelf scrolls only while the pointer is over it; anywhere else the wheel / swipe navigates as usual
+    bool overShelf = false;
+    if (InputDockReady() && view_ == 2) {
+        POINT cp;
+        float cxl = 0.f, cyl = 0.f;
+        if (GetCursorPos(&cp)) {
+            ScreenToClient(hwnd_, &cp);
+            ToPillLocal(cp.x, cp.y, cxl, cyl);
+            const DeckRegions R = Deck(sw_.x, 2.f);
+            overShelf = cxl >= R.split && cyl >= 26.f && cyl <= 132.f;
+        }
+    }
+    const bool shelfScrollable = overShelf && ShelfMaxPx(2) > 0.5f;
     auto scrollShelf = [&](float px) {
         shelfPosT_ = std::clamp(shelfPosT_ + px, 0.f, ShelfMaxPx(2));
         scrollInputT_ = now;
@@ -3549,6 +3572,8 @@ void NotchWindow::ShowContextMenu() {
         if (cfg_.notifListen && (ns == NS::NoIdentity || ns == NS::Denied || ns == NS::Failed))
             m.push_back({41, ns == NS::Denied ? L"Allow in Windows settings\u2026" : L"Set up notification reading\u2026", false, true, false});
     }
+    if (!cfg_.updateSeen.empty() && IsNewerVersion(cfg_.updateSeen))
+        m.push_back({43, L"Download mydock " + cfg_.updateSeen + L"\u2026", false, true, false});
     m.push_back({42, L"Settings\u2026", false, true, false});
     m.push_back({4, L"Mark all read", false, unread_ != 0, false});
     m.push_back({5, L"Clear notifications", false, notifHist_, false});
@@ -3564,6 +3589,7 @@ void NotchWindow::ShowContextMenu() {
         case 23: SetDnd(0); break;
         case 30: SetUserHidden(!userHidden_); break;
         case 41: SetupNotifications(); break;
+        case 43: ShellExecuteW(nullptr, L"open", kReleasesUrl, nullptr, nullptr, SW_SHOWNORMAL); break;
         case 42: {  // the settings app lives next to mydock.exe
             wchar_t exe[MAX_PATH];
             GetModuleFileNameW(nullptr, exe, MAX_PATH);
@@ -5100,6 +5126,12 @@ LRESULT NotchWindow::Handle(UINT m, WPARAM w, LPARAM l) {
                 case IDT_CLOCK:
                     UpdateClock(true);
                     break;
+                case IDT_UPDATE: {
+                    KillTimer(hwnd_, IDT_UPDATE);
+                    const int today = (int)(time(nullptr) / 86400);
+                    if (cfg_.updateCheck && today - cfg_.lastUpdateDay >= 7) UpdateCheckAsync(hwnd_, WM_UPDATE);  // at most once a week
+                    break;
+                }
                 case IDT_DND:
                     ClearDnd();
                     break;
@@ -5235,6 +5267,16 @@ LRESULT NotchWindow::Handle(UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         case WM_QUIT_APP: PostQuitMessage(0); return 0;
+        case WM_UPDATE: {
+            std::unique_ptr<std::wstring> tag((std::wstring*)l);
+            if (w == 1 && tag && !tag->empty()) {
+                cfg_.lastUpdateDay = (int)(time(nullptr) / 86400);
+                cfg_.updateSeen = *tag;
+                cfg_.Save();
+                if (IsNewerVersion(*tag)) ShowToast(L"mydock " + *tag + L" is available (tray menu: Download)", IconKind::Tray, false, 5.f);
+            }
+            return 0;
+        }
         case WM_CURRENCY: {
             std::unique_ptr<std::wstring> msg((std::wstring*)l);
             if (w == 1 && msg) {

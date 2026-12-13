@@ -338,6 +338,7 @@ struct Scene {
 
 class Renderer {
 public:
+    float MeasureToast(const std::wstring& t);  // single-line width of a feedback message in the toast font; 0 before the renderer exists
     float MeasureIdleLyric(const std::wstring& t);  // single-line width of a lyric in the idle-pill font; 0 before the renderer exists
     ~Renderer() { Release(); }
 

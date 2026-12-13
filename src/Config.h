@@ -54,6 +54,9 @@ struct Config {
     std::vector<std::wstring> launcherPins;    // apps pinned to the launcher's start view (shown before the recents)
     std::vector<std::wstring> notifRules;  // "app name=mute" or "app name=bell" (lowercase app display name)
     bool gameBoost = true;   // Game mode also switches Windows to Best performance (only while plugged in)
+    bool updateCheck = true;      // look for a newer release about once a week (opens the Releases page, never installs by itself)
+    int lastUpdateDay = 0;        // days since 1970 of the last check (the only thing remembered about it)
+    std::wstring updateSeen;      // newest release tag found, e.g. "v1.1.0"
     bool trayIcon = true;    // always-present tray icon: Hide for now, Do Not Disturb, Quit
 
     Config();  // fills defaults (browser list, slide order)

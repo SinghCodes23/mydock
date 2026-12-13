@@ -5,6 +5,12 @@
 #include <dwmapi.h>
 #include <shobjidl.h>
 #include <shellapi.h>
+#include <shellscalingapi.h>
+
+#include <memory>
+
+#include "Update.h"
+#include "Version.h"
 #include <tlhelp32.h>
 
 #include <vector>
@@ -74,6 +80,9 @@ void Toggle(HDC dc, int x, int y, bool on, int id) {
 
 int g_tab = 7;      // 7 Home, 0 General, 1 Notifications, 2 Launcher, 3 Slides, 4 Music, 5 Game mode, 6 Hotkeys
 int g_cap = -1;     // Hotkeys page: the row waiting for a key combination (-1 = none)
+std::wstring g_updMsg;   // result of the last "Check now" (this window only; nothing is saved)
+bool g_updNewer = false;
+constexpr UINT WM_UPDATE_RESULT = WM_APP + 1;
 int g_scroll = 0;   // pixels the page is scrolled
 int g_contentH = 0; // height of the current page
 constexpr int kNav = 8;
@@ -317,10 +326,23 @@ void Paint(HWND h) {
                 {L"Time on the idle pill", L"Off: the idle pill shows the app name.", g_cfg.idleClock, 32},
                 {L"Step aside for games and fullscreen video", L"The notch goes dormant so nothing gets in the way.", g_cfg.gameDormantMode, 1041},
                 {L"Best performance in Game mode", L"Only while plugged in. Switch Game mode itself from the Control Center.", g_cfg.gameBoost, 30},
-                {L"Tray icon", L"The small icon by the clock: hide, Do Not Disturb, quit.", g_cfg.trayIcon, 1042}};
+                {L"Tray icon", L"The small icon by the clock: hide, Do Not Disturb, quit.", g_cfg.trayIcon, 1042},
+                {L"Look for updates once a week", L"Asks GitHub for the newest version, then offers to open the download page. Nothing else is sent.", g_cfg.updateCheck, 1044}};
             for (const auto& m : mt) {
                 RECT r = row(m.t, m.d, S(44));
                 toggleAt(r, m.on, m.id);
+            }
+            endCard();
+            section(L"Updates");
+            beginCard();
+            {
+                RECT u = row((std::wstring(L"mydock ") + kVersion).c_str(), g_updMsg.empty() ? L"Press Check now to look for a newer version." : g_updMsg.c_str(), g_updNewer ? S(200) : S(110));
+                buttonAt(u, L"Check now", 1045);
+                if (g_updNewer) {
+                    RECT u2 = u;
+                    u2.right -= S(116);
+                    buttonAt(u2, L"Download", 1046);
+                }
             }
             endCard();
             section(L"Shortcuts");
@@ -516,6 +538,22 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             InvalidateRect(h, nullptr, FALSE);
             return 0;
         }
+        case WM_UPDATE_RESULT: {
+            std::unique_ptr<std::wstring> tag((std::wstring*)l);
+            if (w != 1 || !tag) g_updMsg = L"Could not reach GitHub. Check your connection and try again.";
+            else if (IsNewerVersion(*tag)) { g_updNewer = true; g_updMsg = L"mydock " + *tag + L" is available."; }
+            else g_updMsg = L"You're up to date.";
+            InvalidateRect(h, nullptr, FALSE);
+            return 0;
+        }
+        case WM_DPICHANGED: {  // moved to a screen with another scale: follow it
+            g_s = (float)HIWORD(w) / 96.f;
+            const RECT* nr = (const RECT*)l;
+            SetWindowPos(h, nullptr, nr->left, nr->top, nr->right - nr->left, nr->bottom - nr->top, SWP_NOZORDER | SWP_NOACTIVATE);
+            ClampScroll(h);
+            InvalidateRect(h, nullptr, FALSE);
+            return 0;
+        }
         case WM_SIZE: ClampScroll(h); InvalidateRect(h, nullptr, FALSE); return 0;
         case WM_MOUSEMOVE: {
             const int id = HitAt(GET_X_LPARAM(l), GET_Y_LPARAM(l));
@@ -557,6 +595,9 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (id >= 1000 && id < 1005) { g_cap = g_cap == id - 1000 ? -1 : id - 1000; InvalidateRect(h, nullptr, FALSE); return 0; }
             g_cap = -1;
             if (id == 1043) { g_tab = 6; g_scroll = 0; g_hot = -1; InvalidateRect(h, nullptr, FALSE); return 0; }
+            if (id == 1044) { g_cfg.updateCheck = !g_cfg.updateCheck; NotifyFull(); InvalidateRect(h, nullptr, FALSE); return 0; }
+            if (id == 1045) { g_updMsg = L"Checking\u2026"; g_updNewer = false; UpdateCheckAsync(h, WM_UPDATE_RESULT); InvalidateRect(h, nullptr, FALSE); return 0; }
+            if (id == 1046) { ShellExecuteW(nullptr, L"open", kReleasesUrl, nullptr, nullptr, SW_SHOWNORMAL); return 0; }
             if (id >= 1041 && id <= 1042) {
                 if (id == 1041) g_cfg.gameDormantMode = !g_cfg.gameDormantMode;
                 else g_cfg.trayIcon = !g_cfg.trayIcon;
@@ -649,12 +690,22 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     wc.hIconSm = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(100), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
     wc.lpszClassName = L"MyDockControl";
     RegisterClassExW(&wc);
-    g_s = (float)GetDpiForSystem() / 96.f;
-    const int cw = S(780), ch = S(580);
-    RECT r{0, 0, cw, ch};
-    AdjustWindowRectExForDpi(&r, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0, GetDpiForSystem());
+    // size the window for the monitor it opens on (125 % / 150 % screens), and never taller or wider than that screen's work area
+    const POINT cur = [] { POINT pt{}; GetCursorPos(&pt); return pt; }();
+    const HMONITOR mon = MonitorFromPoint(cur, MONITOR_DEFAULTTOPRIMARY);
+    UINT dpiX = 96, dpiY = 96;
+    if (FAILED(GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &dpiX, &dpiY))) dpiX = 96;
+    g_s = (float)dpiX / 96.f;
+    MONITORINFO mi{sizeof(mi)};
+    GetMonitorInfoW(mon, &mi);
+    const RECT wa = mi.rcWork;
+    RECT r{0, 0, S(780), S(580)};
+    AdjustWindowRectExForDpi(&r, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0, dpiX);
+    const int ww = std::min<int>(r.right - r.left, (wa.right - wa.left) - S(24));
+    const int wh = std::min<int>(r.bottom - r.top, (wa.bottom - wa.top) - S(24));
+    const int wx = wa.left + ((wa.right - wa.left) - ww) / 2, wy = wa.top + ((wa.bottom - wa.top) - wh) / 2;
     HWND w = CreateWindowExW(0, wc.lpszClassName, L"mydock settings", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-                             CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);
+                             wx, wy, ww, wh, nullptr, nullptr, inst, nullptr);
     if (!w) return 1;
     {   // dark title bar (Windows 11)
         const BOOL dark = TRUE;

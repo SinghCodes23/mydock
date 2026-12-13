@@ -1,3 +1,17 @@
+## Round 34b: feedback messages fit
+
+The little message pill (for example "Bluetooth on", "Do Not Disturb off", "Converting to PDF...") now measures its text and grows until the whole message is visible, up to a sensible maximum, also over the music pill. Before, it grew by a fixed amount and longer messages were cut off.
+
+## Round 34: shelf-aware scrolling and weekly update check
+
+- **Shelf scrolling follows the pointer.** With files on the shelf, the mouse wheel and touchpad scroll the shelf only while the pointer is over it. Anywhere else on the notch they navigate between slides as before.
+- **Update check, once a week.** About 30 seconds after start mydock asks GitHub for the newest release (at most once every 7 days, and only if "Look for updates once a week" is on in Home). If it is newer you get a short message and a tray entry "Download mydock vX": it opens the Releases page. Nothing is installed automatically, nothing is sent except the request itself, and only the date of the last check and the newest tag are remembered. Home also has a **Check now** button.
+- Not possible: showing "up next" for music. Windows gives apps only the current track, never the queue.
+
+## Round 33: settings window on scaled screens
+
+The settings window is now sized for the screen it opens on (125 %, 150 %...) and never taller or wider than that screen's usable area, centred, and it follows the scale when moved between screens. Before, on a scaled laptop screen the bottom half could fall off the screen.
+
 ## Round 32b: one-click everything
 
 - `installer\Build installer.bat`: double-click, pick your .pfx in a file dialog, type the password; it builds, signs and packs the installer.
@@ -7,7 +21,7 @@
 ## Round 32: logo and installer
 
 - New app logo (`assets/mydock.png`, `assets/mydock.ico`): black rounded square, white notch, a small music card. Used as the icon of `mydock.exe`, `mydock_control.exe`, the settings window and the installer (and the package logos in `package/Assets`).
-- Installer (`installer/`): Inno Setup script, per-user (no admin), Start Menu shortcuts, optional "start with Windows", clean uninstall that also removes settings. `installer/build-installer.ps1` builds Release, signs the exes and the installer with your .pfx (path given at build time, password typed hidden), and packs `installer/output/mydock-setup-1.0.0.exe`.
+- Installer (`installer/`): Inno Setup script, per-user (no admin), Start Menu shortcuts, optional "start with Windows", clean uninstall that also removes settings. `installer/build-installer.ps1` builds Release, signs the exes and the installer with your .pfx (a .pfx, or the mydock-dev certificate already in Windows), and packs `installer/output/mydock-setup-1.0.0.exe`.
 - The .pfx is never copied, stored or packed; `*.pfx` and `installer/output/` are git-ignored.
 
 ## Round 31b: privacy clean-up

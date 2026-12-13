@@ -23,9 +23,9 @@ add_compile_options("$<$<CONFIG:Release>:/O2;/Gy;/Gw;/GL;/GS->")
 add_link_options("$<$<CONFIG:Release>:/OPT:REF;/OPT:ICF;/LTCG>")
 
 # Shared between mydock.exe and (Phase 5) mydock_control.exe
-add_library(mydock_common STATIC src/Config.cpp)
+add_library(mydock_common STATIC src/Config.cpp src/Update.cpp)
 target_include_directories(mydock_common PUBLIC src)
-target_link_libraries(mydock_common PUBLIC shell32 ole32 user32)
+target_link_libraries(mydock_common PUBLIC shell32 ole32 user32 winhttp)
 
 add_executable(mydock WIN32
   src/main.cpp
@@ -74,7 +74,7 @@ set_source_files_properties(src/third_party/miniz.c PROPERTIES COMPILE_OPTIONS "
 
 # The settings app (Phase 5 begins): edits config.json and tells the running notch to reload
 add_executable(mydock_control WIN32 src/control/main.cpp src/control/control.rc)
-target_link_libraries(mydock_control PRIVATE mydock_common gdi32 dwmapi)
+target_link_libraries(mydock_control PRIVATE mydock_common gdi32 dwmapi shcore)
 
 # Throw-away spike: can a sparse-package identity read other apps' notifications? (see spike/notiflistener/README.md)
 option(MYDOCK_BUILD_SPIKE "Build the notification listener spike" ON)

@@ -198,3 +198,9 @@ Steps are in the chat and in spike/notiflistener/README.md.
 86. Uninstall from Settings > Apps: mydock quits, the folder and `%AppData%\mydock` are removed.
 87. Install with "Show other apps' notifications" ticked: one Windows permission prompt, then mydock starts and shows other apps' notifications (allow access if Windows asks). No PowerShell window is needed.
 88. Uninstall: the package is removed too.
+89. Set Windows display scale to 125 % (and 150 %), open mydock settings: the whole window is on screen, centred; scrolling reaches the bottom of every page.
+90. With 10+ files on the shelf: wheel / two-finger swipe over the shelf scrolls it; the same gesture over the clipboard half (left) changes slide / does nothing as before.
+91. Home > Updates > Check now: shows "You're up to date." (or "mydock vX is available." with a Download button that opens the Releases page). Turn Wi-Fi off first: "Could not reach GitHub".
+92. Home > "Look for updates once a week" off: no automatic check. On: a check runs ~30 s after start, at most once per week.
+93. Publish a release with a higher tag (e.g. v1.0.1): the tray menu shows "Download mydock v1.0.1" and a toast appears.
+94. Toggle things in the Control Center slide (Wi-Fi, Bluetooth, hotspot, Game mode...) and also with music playing: the message that appears is never cut off.
