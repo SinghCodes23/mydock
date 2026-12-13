@@ -1,3 +1,19 @@
+# Version 1.2.0 = Rounds 36, 36b, 36c below
+
+## Round 36c: the browser pill comes back after the launcher
+
+Closing the launcher (Alt+Space again) left the notch at its normal size in a browser. The thin pill was held back while the launcher was still fading out, and nothing asked for it again afterwards. It now returns as soon as the fade ends.
+
+## Round 36b: Alt+Space on the browser pill, and the pill vanishing in Settings
+
+- **Opens at once from the sliver.** Opening from the thin browser pill (Alt+Space, hover or click) now starts growing from a normal idle pill instead of from a 5 px sliver, so it no longer creeps out of nothing.
+- **Fullscreen detection is stricter.** A maximised window (Windows Settings, File Explorer, apps with an auto-hidden taskbar) is no longer taken for a fullscreen app, which was what hid the pill. Only real fullscreen counts, and an unlisted app must stay fullscreen for about half a second before the pill hides, so switching windows no longer blanks it for a moment. Listed games and exclusive-fullscreen games still react immediately.
+
+## Round 36: light on the browser pill, and no more "bad glance"
+
+- **Glow on the thin browser pill.** The sliver now has a soft light along its bottom edge. With music playing it takes the album colour (and swells briefly when the song changes); with nothing playing it is a pale white rim so the pill stays visible on dark pages. A new notification lights it warm orange (or the album colour while music plays); under Do Not Disturb the notification part stays off. The light is drawn inside the pill only, so clicks on browser tabs are not affected. The sliver is also 1 px thicker.
+- **No music flash while opening or closing.** The pill's contents (music, clock, icons) now fade in only once the pill is tall enough to hold them, and fade out as it shrinks; the sliver's light hands over to them smoothly. Before, a half-grown pill could show a squashed music slide for a few frames.
+
 ## Round 35: the notch at 125 % / 150 % / 175 % screen scale
 
 Found from your screenshots: the notch window was the right (bigger) size, but its drawing was not scaled, so the pill and its text were drawn at 100 % size and ended up left of centre and too small. The drawing is now scaled to the screen's DPI, so the notch looks the same size relative to Windows at any scale and sits centred.

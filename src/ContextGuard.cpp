@@ -192,13 +192,34 @@ GuardState ContextGuard::Compute() {
         const bool shellSaysFullscreen = quns == QUNS_BUSY || quns == QUNS_RUNNING_D3D_FULL_SCREEN ||
                                          quns == QUNS_PRESENTATION_MODE;
         covers = covers && (!hasCaption || shellSaysFullscreen);
+        // A maximised window (Windows Settings, Explorer, any app with its taskbar auto-hidden) is not fullscreen: only the shell,
+        // or a borderless window that is not "zoomed", counts. This is what made the pill vanish in Settings.
+        if (covers && !shellSaysFullscreen) {
+            wchar_t cls[64] = {};
+            GetClassNameW(fg, cls, (int)std::size(cls));
+            if (IsZoomed(fg) || wcscmp(cls, L"ApplicationFrameWindow") == 0 || wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
+                wcscmp(cls, L"CabinetWClass") == 0)
+                covers = false;
+        }
     }
 
     GuardState out;
     out.dnd = StateMeansDnd(quns);
 
     const bool d3dFullscreen = quns == QUNS_RUNNING_D3D_FULL_SCREEN && !isBrowser && !isMedia && !isShell;
-    const bool unlistedFullscreenApp = covers && !isBrowser && !isMedia;
+    bool unlistedFullscreenApp = covers && !isBrowser && !isMedia;
+    // A window that merely passes through a fullscreen-sized state while switching must not blank the pill: an unlisted app has to
+    // stay fullscreen for ~0.45 s before it counts (listed games and real D3D fullscreen react at once).
+    if (unlistedFullscreenApp && !isListedGame && !d3dFullscreen) {
+        const ULONGLONG now = GetTickCount64();
+        if (coverWnd_ != fg) { coverWnd_ = fg; coverSince_ = now; }
+        if (now - coverSince_ < 450) {
+            unlistedFullscreenApp = false;
+            Schedule(520);
+        }
+    } else if (!unlistedFullscreenApp) {
+        coverWnd_ = nullptr;
+    }
 
     if (isSlideShow || quns == QUNS_PRESENTATION_MODE) {
         out.mode = ContextMode::Dormant;
