@@ -1,0 +1,27 @@
+# Maintainer: Mancirat Singh <singhcodes23@users.noreply.github.com>
+pkgname=mydock
+pkgver=1.2.0
+pkgrel=0
+pkgdesc="Floating top-edge dynamic notch for Linux desktops"
+url="https://github.com/SinghCodes23/mydock"
+arch="x86_64 aarch64"
+license="MIT"
+makedepends="cmake samurai pkgconf gtk4.0-dev curl-dev gtk4-layer-shell-dev"
+subpackages="$pkgname-doc"
+source="$pkgname-$pkgver.tar.gz::https://github.com/SinghCodes23/mydock/archive/refs/tags/v$pkgver.tar.gz"
+
+build() {
+	cmake -B build -G Ninja \
+		-DCMAKE_BUILD_TYPE=Release \
+		-DCMAKE_INSTALL_PREFIX=/usr \
+		-DMYDOCK_BUILD_GUI=ON
+	cmake --build build
+}
+
+check() {
+	ctest --test-dir build --output-on-failure
+}
+
+package() {
+	DESTDIR="$pkgdir" cmake --install build
+}
