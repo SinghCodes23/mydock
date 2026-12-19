@@ -36,3 +36,11 @@ installer/output/
 installer/staging/
 *.msix
 *.cer
+
+# Linux build and package outputs
+dist/
+*.deb
+*.rpm
+*.pkg.tar.zst
+*.AppImage
+packaging/linux/build/
