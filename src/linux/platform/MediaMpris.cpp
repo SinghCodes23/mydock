@@ -1,0 +1,663 @@
+#include "platform/MediaMpris.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+
+namespace mydock::linux_app {
+
+namespace {
+
+constexpr const char* kMprisPrefix = "org.mpris.MediaPlayer2.";
+constexpr const char* kMprisPath = "/org/mpris/MediaPlayer2";
+constexpr const char* kMprisPlayerIface = "org.mpris.MediaPlayer2.Player";
+constexpr const char* kMprisRootIface = "org.mpris.MediaPlayer2";
+
+std::string PrettyPlayerName(const std::string& busName) {
+    std::string s = busName;
+    if (s.rfind(kMprisPrefix, 0) == 0) {
+        s.erase(0, std::strlen(kMprisPrefix));
+    }
+    const size_t dot = s.find('.');
+    if (dot != std::string::npos) {
+        s.resize(dot);
+    }
+    if (!s.empty()) {
+        s[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(s[0])));
+    }
+    return s;
+}
+
+std::string FileUriToPath(const std::string& uri) {
+    if (uri.rfind("file://", 0) != 0) return {};
+    gchar* path = g_filename_from_uri(uri.c_str(), nullptr, nullptr);
+    if (!path) return {};
+    std::string out(path);
+    g_free(path);
+    return out;
+}
+
+struct PlayerQueryCtx {
+    MediaMpris* self = nullptr;
+    std::string busName;
+    bool isFallbackProbe = false;
+};
+
+}  // namespace
+
+int64_t MediaState::InterpolatedPositionMs(int64_t nowMonoUs) const {
+    if (!playing || lastPosUpdateUs <= 0 || nowMonoUs <= lastPosUpdateUs) {
+        return positionMs;
+    }
+    const int64_t deltaMs = (nowMonoUs - lastPosUpdateUs) / 1000;
+    int64_t pos = positionMs + deltaMs;
+    if (durationMs > 0) {
+        pos = std::min(pos, durationMs);
+    }
+    return std::max<int64_t>(0, pos);
+}
+
+MediaMpris::~MediaMpris() {
+    Stop();
+}
+
+void MediaMpris::Start(ChangeCallback cb) {
+    if (started_) return;
+    started_ = true;
+    onChange_ = std::move(cb);
+    cancellable_ = g_cancellable_new();
+    g_bus_get(G_BUS_TYPE_SESSION, cancellable_, &MediaMpris::OnBusReady, this);
+}
+
+void MediaMpris::Stop() {
+    if (!started_) return;
+    started_ = false;
+    onChange_ = nullptr;
+
+    if (cancellable_) {
+        g_cancellable_cancel(cancellable_);
+        g_clear_object(&cancellable_);
+    }
+    if (bus_) {
+        if (subNameOwner_) g_dbus_connection_signal_unsubscribe(bus_, subNameOwner_);
+        if (subProps_) g_dbus_connection_signal_unsubscribe(bus_, subProps_);
+        if (subSeeked_) g_dbus_connection_signal_unsubscribe(bus_, subSeeked_);
+        subNameOwner_ = 0;
+        subProps_ = 0;
+        subSeeked_ = 0;
+        g_clear_object(&bus_);
+    }
+}
+
+void MediaMpris::OnBusReady(GObject* /*source*/, GAsyncResult* res, gpointer userData) {
+    GError* err = nullptr;
+    GDBusConnection* conn = g_bus_get_finish(res, &err);
+    if (err) {
+        g_error_free(err);
+        return;
+    }
+    auto* self = static_cast<MediaMpris*>(userData);
+    if (!self->started_) {
+        g_object_unref(conn);
+        return;
+    }
+    self->bus_ = conn;
+
+    self->subNameOwner_ = g_dbus_connection_signal_subscribe(
+        self->bus_,
+        "org.freedesktop.DBus",
+        "org.freedesktop.DBus",
+        "NameOwnerChanged",
+        "/org/freedesktop/DBus",
+        nullptr,
+        G_DBUS_SIGNAL_FLAGS_NONE,
+        &MediaMpris::OnNameOwnerChanged,
+        self,
+        nullptr);
+
+    self->subProps_ = g_dbus_connection_signal_subscribe(
+        self->bus_,
+        nullptr,
+        "org.freedesktop.DBus.Properties",
+        "PropertiesChanged",
+        kMprisPath,
+        kMprisPlayerIface,
+        G_DBUS_SIGNAL_FLAGS_NONE,
+        &MediaMpris::OnPropertiesChanged,
+        self,
+        nullptr);
+
+    self->subSeeked_ = g_dbus_connection_signal_subscribe(
+        self->bus_,
+        nullptr,
+        kMprisPlayerIface,
+        "Seeked",
+        kMprisPath,
+        nullptr,
+        G_DBUS_SIGNAL_FLAGS_NONE,
+        &MediaMpris::OnSeeked,
+        self,
+        nullptr);
+
+    self->Refresh();
+}
+
+void MediaMpris::Refresh() {
+    if (!bus_ || !started_) return;
+    g_dbus_connection_call(
+        bus_,
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "ListNames",
+        nullptr,
+        G_VARIANT_TYPE("(as)"),
+        G_DBUS_CALL_FLAGS_NONE,
+        2000,
+        cancellable_,
+        &MediaMpris::OnListNamesDone,
+        this);
+}
+
+void MediaMpris::OnListNamesDone(GObject* source, GAsyncResult* res, gpointer userData) {
+    GError* err = nullptr;
+    GVariant* ret = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), res, &err);
+    if (err) {
+        g_error_free(err);
+        return;
+    }
+    auto* self = static_cast<MediaMpris*>(userData);
+    if (!self->started_) {
+        g_variant_unref(ret);
+        return;
+    }
+
+    self->players_.clear();
+    GVariantIter* iter = nullptr;
+    g_variant_get(ret, "(as)", &iter);
+    const gchar* name = nullptr;
+    while (g_variant_iter_next(iter, "&s", &name)) {
+        if (name && std::strncmp(name, kMprisPrefix, std::strlen(kMprisPrefix)) == 0) {
+            self->players_.emplace_back(name);
+        }
+    }
+    g_variant_iter_free(iter);
+    g_variant_unref(ret);
+
+    if (self->players_.empty()) {
+        self->state_ = MediaState{};
+        self->trackId_.clear();
+        self->EmitChange();
+        return;
+    }
+
+    if (!self->state_.busName.empty() &&
+        std::find(self->players_.begin(), self->players_.end(), self->state_.busName) == self->players_.end()) {
+        self->state_ = MediaState{};
+        self->trackId_.clear();
+    }
+
+    // Keep current player if still present, and also probe others to prefer a playing player.
+    for (const auto& p : self->players_) {
+        self->FetchPlayerProps(p);
+    }
+}
+
+void MediaMpris::FetchPlayerProps(const std::string& busName) {
+    if (!bus_ || !started_) return;
+    auto* ctx = new PlayerQueryCtx{this, busName, false};
+    g_dbus_connection_call(
+        bus_,
+        busName.c_str(),
+        kMprisPath,
+        "org.freedesktop.DBus.Properties",
+        "GetAll",
+        g_variant_new("(s)", kMprisPlayerIface),
+        G_VARIANT_TYPE("(a{sv})"),
+        G_DBUS_CALL_FLAGS_NONE,
+        2000,
+        cancellable_,
+        &MediaMpris::OnGetAllDone,
+        ctx);
+}
+
+void MediaMpris::OnGetAllDone(GObject* source, GAsyncResult* res, gpointer userData) {
+    auto* ctx = static_cast<PlayerQueryCtx*>(userData);
+    GError* err = nullptr;
+    GVariant* ret = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), res, &err);
+    if (err) {
+        g_error_free(err);
+        delete ctx;
+        return;
+    }
+    MediaMpris* self = ctx->self;
+    const std::string busName = std::move(ctx->busName);
+    delete ctx;
+
+    if (!self->started_) {
+        g_variant_unref(ret);
+        return;
+    }
+
+    GVariant* dict = g_variant_get_child_value(ret, 0);
+
+    bool isPlaying = false;
+    GVariant* statusVar = g_variant_lookup_value(dict, "PlaybackStatus", G_VARIANT_TYPE_STRING);
+    if (statusVar) {
+        const gchar* st = g_variant_get_string(statusVar, nullptr);
+        isPlaying = (st && std::strcmp(st, "Playing") == 0);
+        g_variant_unref(statusVar);
+    }
+
+    const bool switchPlayer =
+        !self->state_.active ||
+        self->state_.busName == busName ||
+        (isPlaying && !self->state_.playing);
+
+    if (switchPlayer) {
+        const bool isNewPlayer = (self->state_.busName != busName);
+        if (isNewPlayer) {
+            self->state_ = MediaState{};
+            self->state_.busName = busName;
+            self->state_.playerName = PrettyPlayerName(busName);
+            self->trackId_.clear();
+        }
+        self->state_.active = true;
+        self->ApplyPropertiesDict(dict, true);
+
+        if (isNewPlayer) {
+            auto* idCtx = new PlayerQueryCtx{self, busName, false};
+            g_dbus_connection_call(
+                self->bus_,
+                busName.c_str(),
+                kMprisPath,
+                "org.freedesktop.DBus.Properties",
+                "Get",
+                g_variant_new("(ss)", kMprisRootIface, "Identity"),
+                G_VARIANT_TYPE("(v)"),
+                G_DBUS_CALL_FLAGS_NONE,
+                1500,
+                self->cancellable_,
+                &MediaMpris::OnGetIdentityDone,
+                idCtx);
+        }
+        self->EmitChange();
+    }
+
+    g_variant_unref(dict);
+    g_variant_unref(ret);
+}
+
+void MediaMpris::OnGetIdentityDone(GObject* source, GAsyncResult* res, gpointer userData) {
+    auto* ctx = static_cast<PlayerQueryCtx*>(userData);
+    GError* err = nullptr;
+    GVariant* ret = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), res, &err);
+    if (err) {
+        g_error_free(err);
+        delete ctx;
+        return;
+    }
+    MediaMpris* self = ctx->self;
+    const std::string busName = std::move(ctx->busName);
+    delete ctx;
+
+    if (self->started_ && self->state_.busName == busName) {
+        GVariant* val = nullptr;
+        g_variant_get(ret, "(v)", &val);
+        if (val && g_variant_is_of_type(val, G_VARIANT_TYPE_STRING)) {
+            const gchar* id = g_variant_get_string(val, nullptr);
+            if (id && id[0] != '\0') {
+                self->state_.playerName = id;
+                self->EmitChange();
+            }
+        }
+        if (val) g_variant_unref(val);
+    }
+    g_variant_unref(ret);
+}
+
+void MediaMpris::ApplyMetadata(GVariant* metaDict) {
+    if (!metaDict) return;
+
+    auto readStr = [&](const char* key) -> std::string {
+        GVariant* v = g_variant_lookup_value(metaDict, key, G_VARIANT_TYPE_STRING);
+        if (!v) return {};
+        std::string out(g_variant_get_string(v, nullptr));
+        g_variant_unref(v);
+        return out;
+    };
+
+    const std::string newTitle = readStr("xesam:title");
+    const std::string newAlbum = readStr("xesam:album");
+    const std::string newArtUrl = readStr("mpris:artUrl");
+
+    std::string newArtist;
+    GVariant* artistArr = g_variant_lookup_value(metaDict, "xesam:artist", G_VARIANT_TYPE_STRING_ARRAY);
+    if (artistArr) {
+        gsize len = 0;
+        const gchar** items = g_variant_get_strv(artistArr, &len);
+        for (gsize i = 0; i < len; ++i) {
+            if (!items[i] || items[i][0] == '\0') continue;
+            if (!newArtist.empty()) newArtist += ", ";
+            newArtist += items[i];
+        }
+        g_free(items);
+        g_variant_unref(artistArr);
+    }
+
+    int64_t newDurationMs = 0;
+    GVariant* lenVar = g_variant_lookup_value(metaDict, "mpris:length", nullptr);
+    if (lenVar) {
+        if (g_variant_is_of_type(lenVar, G_VARIANT_TYPE_INT64)) {
+            newDurationMs = std::max<int64_t>(0, g_variant_get_int64(lenVar) / 1000);
+        } else if (g_variant_is_of_type(lenVar, G_VARIANT_TYPE_UINT64)) {
+            newDurationMs = static_cast<int64_t>(g_variant_get_uint64(lenVar) / 1000);
+        }
+        g_variant_unref(lenVar);
+    }
+
+    std::string newTrackId;
+    GVariant* tidVar = g_variant_lookup_value(metaDict, "mpris:trackid", nullptr);
+    if (tidVar) {
+        if (g_variant_is_of_type(tidVar, G_VARIANT_TYPE_OBJECT_PATH) ||
+            g_variant_is_of_type(tidVar, G_VARIANT_TYPE_STRING)) {
+            newTrackId = g_variant_get_string(tidVar, nullptr);
+        }
+        g_variant_unref(tidVar);
+    }
+
+    if (newTrackId != trackId_ || newTitle != state_.title) {
+        trackId_ = newTrackId;
+        state_.positionMs = 0;
+        state_.lastPosUpdateUs = g_get_monotonic_time();
+    }
+
+    state_.title = newTitle;
+    state_.artist = newArtist;
+    state_.album = newAlbum;
+    state_.durationMs = newDurationMs;
+    if (newArtUrl != state_.artUrl) {
+        state_.artUrl = newArtUrl;
+        state_.artPath = FileUriToPath(newArtUrl);
+    }
+}
+
+void MediaMpris::ApplyPropertiesDict(GVariant* dict, bool isFullSnapshot) {
+    GVariantIter iter;
+    const gchar* key = nullptr;
+    GVariant* val = nullptr;
+    g_variant_iter_init(&iter, dict);
+    const int64_t nowUs = g_get_monotonic_time();
+
+    while (g_variant_iter_next(&iter, "{&sv}", &key, &val)) {
+        if (std::strcmp(key, "PlaybackStatus") == 0 && g_variant_is_of_type(val, G_VARIANT_TYPE_STRING)) {
+            const gchar* st = g_variant_get_string(val, nullptr);
+            const bool nowPlaying = (st && std::strcmp(st, "Playing") == 0);
+            if (nowPlaying != state_.playing || isFullSnapshot) {
+                state_.positionMs = state_.InterpolatedPositionMs(nowUs);
+                state_.lastPosUpdateUs = nowUs;
+                state_.playing = nowPlaying;
+                state_.lastActivityUs = nowUs;
+            }
+        } else if (std::strcmp(key, "Metadata") == 0 && g_variant_is_of_type(val, G_VARIANT_TYPE("a{sv}"))) {
+            ApplyMetadata(val);
+            state_.lastActivityUs = nowUs;
+        } else if (std::strcmp(key, "Position") == 0 && g_variant_is_of_type(val, G_VARIANT_TYPE_INT64)) {
+            state_.positionMs = std::max<int64_t>(0, g_variant_get_int64(val) / 1000);
+            state_.lastPosUpdateUs = nowUs;
+        } else if (std::strcmp(key, "Volume") == 0 && g_variant_is_of_type(val, G_VARIANT_TYPE_DOUBLE)) {
+            state_.volume = std::clamp(g_variant_get_double(val), 0.0, 1.0);
+        } else if (std::strcmp(key, "Shuffle") == 0 && g_variant_is_of_type(val, G_VARIANT_TYPE_BOOLEAN)) {
+            state_.shuffle = g_variant_get_boolean(val) != FALSE;
+        } else if (std::strcmp(key, "LoopStatus") == 0 && g_variant_is_of_type(val, G_VARIANT_TYPE_STRING)) {
+            state_.loopStatus = g_variant_get_string(val, nullptr);
+        } else if (std::strcmp(key, "CanPlay") == 0 && g_variant_is_of_type(val, G_VARIANT_TYPE_BOOLEAN)) {
+            state_.canPlay = g_variant_get_boolean(val) != FALSE;
+        } else if (std::strcmp(key, "CanPause") == 0 && g_variant_is_of_type(val, G_VARIANT_TYPE_BOOLEAN)) {
+            state_.canPause = g_variant_get_boolean(val) != FALSE;
+        } else if (std::strcmp(key, "CanGoNext") == 0 && g_variant_is_of_type(val, G_VARIANT_TYPE_BOOLEAN)) {
+            state_.canGoNext = g_variant_get_boolean(val) != FALSE;
+        } else if (std::strcmp(key, "CanGoPrevious") == 0 && g_variant_is_of_type(val, G_VARIANT_TYPE_BOOLEAN)) {
+            state_.canGoPrevious = g_variant_get_boolean(val) != FALSE;
+        } else if (std::strcmp(key, "CanSeek") == 0 && g_variant_is_of_type(val, G_VARIANT_TYPE_BOOLEAN)) {
+            state_.canSeek = g_variant_get_boolean(val) != FALSE;
+        } else if (std::strcmp(key, "CanControl") == 0 && g_variant_is_of_type(val, G_VARIANT_TYPE_BOOLEAN)) {
+            state_.canControl = g_variant_get_boolean(val) != FALSE;
+        }
+        g_variant_unref(val);
+    }
+    if (state_.lastActivityUs == 0) {
+        state_.lastActivityUs = nowUs;
+    }
+}
+
+void MediaMpris::OnNameOwnerChanged(GDBusConnection* /*conn*/,
+                                    const gchar* /*sender*/,
+                                    const gchar* /*objectPath*/,
+                                    const gchar* /*ifaceName*/,
+                                    const gchar* /*signalName*/,
+                                    GVariant* parameters,
+                                    gpointer userData) {
+    auto* self = static_cast<MediaMpris*>(userData);
+    if (!self->started_) return;
+    const gchar* name = nullptr;
+    const gchar* oldOwner = nullptr;
+    const gchar* newOwner = nullptr;
+    g_variant_get(parameters, "(&s&s&s)", &name, &oldOwner, &newOwner);
+    if (!name || std::strncmp(name, kMprisPrefix, std::strlen(kMprisPrefix)) != 0) {
+        return;
+    }
+    self->Refresh();
+}
+
+void MediaMpris::OnPropertiesChanged(GDBusConnection* /*conn*/,
+                                     const gchar* sender,
+                                     const gchar* /*objectPath*/,
+                                     const gchar* /*ifaceName*/,
+                                     const gchar* /*signalName*/,
+                                     GVariant* parameters,
+                                     gpointer userData) {
+    auto* self = static_cast<MediaMpris*>(userData);
+    if (!self->started_) return;
+
+    const gchar* iface = nullptr;
+    GVariant* changed = nullptr;
+    GVariant* invalidated = nullptr;
+    g_variant_get(parameters, "(&s@a{sv}@as)", &iface, &changed, &invalidated);
+
+    bool matchesActive = sender && self->state_.busName == sender;
+    if (!matchesActive) {
+        GVariant* stVar = g_variant_lookup_value(changed, "PlaybackStatus", G_VARIANT_TYPE_STRING);
+        if (stVar) {
+            const gchar* st = g_variant_get_string(stVar, nullptr);
+            if (st && std::strcmp(st, "Playing") == 0) {
+                g_variant_unref(stVar);
+                g_variant_unref(changed);
+                g_variant_unref(invalidated);
+                self->FetchPlayerProps(sender ? std::string(sender) : std::string());
+                return;
+            }
+            g_variant_unref(stVar);
+        }
+        g_variant_unref(changed);
+        g_variant_unref(invalidated);
+        if (!self->state_.active) {
+            self->Refresh();
+        }
+        return;
+    }
+
+    self->ApplyPropertiesDict(changed, false);
+    self->PollPosition();
+    self->EmitChange();
+
+    g_variant_unref(changed);
+    g_variant_unref(invalidated);
+}
+
+void MediaMpris::OnSeeked(GDBusConnection* /*conn*/,
+                          const gchar* sender,
+                          const gchar* /*objectPath*/,
+                          const gchar* /*ifaceName*/,
+                          const gchar* /*signalName*/,
+                          GVariant* parameters,
+                          gpointer userData) {
+    auto* self = static_cast<MediaMpris*>(userData);
+    if (!self->started_ || !sender || self->state_.busName != sender) return;
+    gint64 posUs = 0;
+    g_variant_get(parameters, "(x)", &posUs);
+    self->state_.positionMs = std::max<int64_t>(0, posUs / 1000);
+    self->state_.lastPosUpdateUs = g_get_monotonic_time();
+    self->EmitChange();
+}
+
+void MediaMpris::PollPosition() {
+    if (!bus_ || !started_ || !state_.active || state_.busName.empty()) return;
+    auto* ctx = new PlayerQueryCtx{this, state_.busName, false};
+    g_dbus_connection_call(
+        bus_,
+        state_.busName.c_str(),
+        kMprisPath,
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        g_variant_new("(ss)", kMprisPlayerIface, "Position"),
+        G_VARIANT_TYPE("(v)"),
+        G_DBUS_CALL_FLAGS_NONE,
+        1500,
+        cancellable_,
+        &MediaMpris::OnGetPositionDone,
+        ctx);
+}
+
+void MediaMpris::OnGetPositionDone(GObject* source, GAsyncResult* res, gpointer userData) {
+    auto* ctx = static_cast<PlayerQueryCtx*>(userData);
+    GError* err = nullptr;
+    GVariant* ret = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), res, &err);
+    if (err) {
+        g_error_free(err);
+        delete ctx;
+        return;
+    }
+    MediaMpris* self = ctx->self;
+    const std::string busName = std::move(ctx->busName);
+    delete ctx;
+
+    if (self->started_ && self->state_.busName == busName) {
+        GVariant* val = nullptr;
+        g_variant_get(ret, "(v)", &val);
+        if (val && g_variant_is_of_type(val, G_VARIANT_TYPE_INT64)) {
+            self->state_.positionMs = std::max<int64_t>(0, g_variant_get_int64(val) / 1000);
+            self->state_.lastPosUpdateUs = g_get_monotonic_time();
+        }
+        if (val) g_variant_unref(val);
+    }
+    g_variant_unref(ret);
+}
+
+void MediaMpris::CallPlayerMethod(const char* method, GVariant* params) {
+    if (!bus_ || !state_.active || state_.busName.empty()) return;
+    g_dbus_connection_call(
+        bus_,
+        state_.busName.c_str(),
+        kMprisPath,
+        kMprisPlayerIface,
+        method,
+        params,
+        nullptr,
+        G_DBUS_CALL_FLAGS_NONE,
+        1500,
+        cancellable_,
+        nullptr,
+        nullptr);
+}
+
+void MediaMpris::SetPlayerProperty(const char* prop, GVariant* value) {
+    if (!bus_ || !state_.active || state_.busName.empty()) return;
+    g_dbus_connection_call(
+        bus_,
+        state_.busName.c_str(),
+        kMprisPath,
+        "org.freedesktop.DBus.Properties",
+        "Set",
+        g_variant_new("(ssv)", kMprisPlayerIface, prop, value),
+        nullptr,
+        G_DBUS_CALL_FLAGS_NONE,
+        1500,
+        cancellable_,
+        nullptr,
+        nullptr);
+}
+
+void MediaMpris::PlayPause() {
+    CallPlayerMethod("PlayPause");
+}
+
+void MediaMpris::Next() {
+    CallPlayerMethod("Next");
+}
+
+void MediaMpris::Previous() {
+    CallPlayerMethod("Previous");
+}
+
+void MediaMpris::SeekToMs(int64_t posMs) {
+    if (!state_.active || trackId_.empty() || !state_.canSeek ||
+        !g_variant_is_object_path(trackId_.c_str())) {
+        return;
+    }
+    const int64_t clamped = state_.durationMs > 0
+                                ? std::clamp<int64_t>(posMs, 0, state_.durationMs)
+                                : std::max<int64_t>(0, posMs);
+    CallPlayerMethod("SetPosition", g_variant_new("(ox)", trackId_.c_str(), clamped * 1000));
+    state_.positionMs = clamped;
+    state_.lastPosUpdateUs = g_get_monotonic_time();
+    EmitChange();
+}
+
+void MediaMpris::SetVolume(double vol) {
+    const double clamped = std::clamp(vol, 0.0, 1.0);
+    state_.volume = clamped;
+    SetPlayerProperty("Volume", g_variant_new_double(clamped));
+    EmitChange();
+}
+
+void MediaMpris::ToggleShuffle() {
+    state_.shuffle = !state_.shuffle;
+    SetPlayerProperty("Shuffle", g_variant_new_boolean(state_.shuffle ? TRUE : FALSE));
+    EmitChange();
+}
+
+void MediaMpris::CycleLoop() {
+    std::string next = "None";
+    if (state_.loopStatus == "None") next = "Playlist";
+    else if (state_.loopStatus == "Playlist") next = "Track";
+    else next = "None";
+    state_.loopStatus = next;
+    SetPlayerProperty("LoopStatus", g_variant_new_string(next.c_str()));
+    EmitChange();
+}
+
+void MediaMpris::Raise() {
+    if (!bus_ || !state_.active || state_.busName.empty()) return;
+    g_dbus_connection_call(
+        bus_,
+        state_.busName.c_str(),
+        kMprisPath,
+        kMprisRootIface,
+        "Raise",
+        nullptr,
+        nullptr,
+        G_DBUS_CALL_FLAGS_NONE,
+        1500,
+        cancellable_,
+        nullptr,
+        nullptr);
+}
+
+void MediaMpris::EmitChange() {
+    if (onChange_) {
+        onChange_(state_);
+    }
+}
+
+}  // namespace mydock::linux_app
