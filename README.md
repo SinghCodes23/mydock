@@ -15,6 +15,66 @@ Command line (x64 Native Tools prompt):
 
 Quit: right-click the pill -> *Quit mydock*, or `taskkill /im mydock.exe`.
 
+## Linux installation
+
+### One-command install & automatic updates (`apt` / `dnf` / `yum` / `zypper`)
+
+```sh
+curl -fsSL https://singhcodes23.github.io/mydock/install.sh | sudo sh
+```
+
+This adds the GPG-signed repository for Debian/Ubuntu/Zorin/Mint/Pop!_OS (`apt`) or Fedora/RHEL/Rocky/Alma/openSUSE (`dnf`/`yum`/`zypper`) and installs `mydock`. After that, normal system updates automatically scan for and apply new releases:
+
+- Debian / Ubuntu / Zorin / Mint / Pop!_OS: `sudo apt update && sudo apt upgrade`
+- Fedora / RHEL / Rocky / Alma: `sudo dnf upgrade` (or `sudo yum upgrade`)
+- openSUSE: `sudo zypper up`
+
+Supported installer flags (pass via `sh -s -- <flags>`):
+
+- `--repo-only` — configure the repository without installing `mydock`
+- `--dry-run` — print the actions without modifying the system
+- `--method=<auto|apt|dnf|yum|zypper|pacman|tarball|appimage>` — override auto-detection
+- `--uninstall` — remove `mydock` and its configured repository / local install files
+
+Example:
+
+```sh
+curl -fsSL https://singhcodes23.github.io/mydock/install.sh | sh -s -- --dry-run --method=apt
+```
+
+### Separate package downloads per provider
+
+Download individual release packages from [GitHub Releases](https://github.com/SinghCodes23/mydock/releases/latest):
+
+- **Debian / Ubuntu / Zorin / Mint**: `.deb` — `sudo apt install ./mydock_<version>_amd64.deb`
+- **Fedora / RHEL / openSUSE**: `.rpm` — `sudo dnf install ./mydock-<version>-1.*.rpm` or `sudo zypper install ./mydock-<version>-1.*.rpm`
+- **Arch Linux / Manjaro**: `.pkg.tar.zst` — `sudo pacman -U mydock-<version>-1-x86_64.pkg.tar.zst` (or build with the AUR-ready `packaging/linux/arch/PKGBUILD`)
+- **Alpine Linux**: build with `packaging/linux/alpine/APKBUILD`
+- **Universal Linux**: `.AppImage` (`chmod +x` and run directly) or `.tar.gz` (includes `install-local.sh` / `uninstall-local.sh`; the curl installer also provides `mydock-update` for tarball/AppImage installs)
+
+### Build from source on Linux
+
+Install build dependencies:
+
+- **Debian / Ubuntu**: `cmake ninja-build pkg-config libgtk-4-dev libcurl4-openssl-dev` (optional: `libgtk4-layer-shell-dev`)
+- **Fedora**: `cmake ninja-build pkgconf-pkg-config gtk4-devel libcurl-devel` (optional: `gtk4-layer-shell-devel`)
+- **Arch Linux**: `cmake ninja pkgconf gtk4 curl` (optional: `gtk4-layer-shell`)
+
+Then configure, build, and run tests:
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+### Quick usage
+
+- Start the notch: `mydock`
+- Open settings: `mydock-control`
+- CLI flags (forwarded to the running instance): `--toggle`, `--show`, `--hide`, `--launcher`, `--clipboard`, `--reload`, `--quit`, `--version`, `--check-update`
+- **Wayland / GNOME note**: when built with `gtk4-layer-shell`, `mydock` anchors directly to the top edge on wlroots, KDE, Hyprland, and Sway. On GNOME Wayland, it falls back to a floating top-centered window.
+
 ## Phase 2 - File Dock
 
 The dock is a **hard override**, not a slide: while 1+ files are staged or a file is being dragged
