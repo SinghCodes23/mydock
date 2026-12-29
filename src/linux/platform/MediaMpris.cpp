@@ -37,11 +37,20 @@ std::string FileUriToPath(const std::string& uri) {
     return out;
 }
 
+struct AliveCtx {
+    MediaMpris* self = nullptr;
+    std::shared_ptr<std::atomic<bool>> alive;
+};
+
 struct PlayerQueryCtx {
     MediaMpris* self = nullptr;
+    std::shared_ptr<std::atomic<bool>> alive;
     std::string busName;
-    bool isFallbackProbe = false;
 };
+
+void DestroyAliveCtx(gpointer data) {
+    delete static_cast<AliveCtx*>(data);
+}
 
 }  // namespace
 
@@ -64,14 +73,17 @@ MediaMpris::~MediaMpris() {
 void MediaMpris::Start(ChangeCallback cb) {
     if (started_) return;
     started_ = true;
+    alive_ = std::make_shared<std::atomic<bool>>(true);
     onChange_ = std::move(cb);
     cancellable_ = g_cancellable_new();
-    g_bus_get(G_BUS_TYPE_SESSION, cancellable_, &MediaMpris::OnBusReady, this);
+    auto* ctx = new AliveCtx{this, alive_};
+    g_bus_get(G_BUS_TYPE_SESSION, cancellable_, &MediaMpris::OnBusReady, ctx);
 }
 
 void MediaMpris::Stop() {
     if (!started_) return;
     started_ = false;
+    if (alive_) alive_->store(false);
     onChange_ = nullptr;
 
     if (cancellable_) {
@@ -87,20 +99,24 @@ void MediaMpris::Stop() {
         subSeeked_ = 0;
         g_clear_object(&bus_);
     }
+    ownerToBus_.clear();
+    busToOwner_.clear();
+    players_.clear();
 }
 
 void MediaMpris::OnBusReady(GObject* /*source*/, GAsyncResult* res, gpointer userData) {
+    std::unique_ptr<AliveCtx> ctx(static_cast<AliveCtx*>(userData));
     GError* err = nullptr;
     GDBusConnection* conn = g_bus_get_finish(res, &err);
     if (err) {
         g_error_free(err);
         return;
     }
-    auto* self = static_cast<MediaMpris*>(userData);
-    if (!self->started_) {
+    if (!ctx->alive || !ctx->alive->load() || !ctx->self->started_) {
         g_object_unref(conn);
         return;
     }
+    MediaMpris* self = ctx->self;
     self->bus_ = conn;
 
     self->subNameOwner_ = g_dbus_connection_signal_subscribe(
@@ -112,8 +128,8 @@ void MediaMpris::OnBusReady(GObject* /*source*/, GAsyncResult* res, gpointer use
         nullptr,
         G_DBUS_SIGNAL_FLAGS_NONE,
         &MediaMpris::OnNameOwnerChanged,
-        self,
-        nullptr);
+        new AliveCtx{self, self->alive_},
+        &DestroyAliveCtx);
 
     self->subProps_ = g_dbus_connection_signal_subscribe(
         self->bus_,
@@ -124,8 +140,8 @@ void MediaMpris::OnBusReady(GObject* /*source*/, GAsyncResult* res, gpointer use
         kMprisPlayerIface,
         G_DBUS_SIGNAL_FLAGS_NONE,
         &MediaMpris::OnPropertiesChanged,
-        self,
-        nullptr);
+        new AliveCtx{self, self->alive_},
+        &DestroyAliveCtx);
 
     self->subSeeked_ = g_dbus_connection_signal_subscribe(
         self->bus_,
@@ -136,14 +152,15 @@ void MediaMpris::OnBusReady(GObject* /*source*/, GAsyncResult* res, gpointer use
         nullptr,
         G_DBUS_SIGNAL_FLAGS_NONE,
         &MediaMpris::OnSeeked,
-        self,
-        nullptr);
+        new AliveCtx{self, self->alive_},
+        &DestroyAliveCtx);
 
     self->Refresh();
 }
 
 void MediaMpris::Refresh() {
     if (!bus_ || !started_) return;
+    auto* ctx = new AliveCtx{this, alive_};
     g_dbus_connection_call(
         bus_,
         "org.freedesktop.DBus",
@@ -156,21 +173,22 @@ void MediaMpris::Refresh() {
         2000,
         cancellable_,
         &MediaMpris::OnListNamesDone,
-        this);
+        ctx);
 }
 
 void MediaMpris::OnListNamesDone(GObject* source, GAsyncResult* res, gpointer userData) {
+    std::unique_ptr<AliveCtx> ctx(static_cast<AliveCtx*>(userData));
     GError* err = nullptr;
     GVariant* ret = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), res, &err);
     if (err) {
         g_error_free(err);
         return;
     }
-    auto* self = static_cast<MediaMpris*>(userData);
-    if (!self->started_) {
+    if (!ctx->alive || !ctx->alive->load() || !ctx->self->started_) {
         g_variant_unref(ret);
         return;
     }
+    MediaMpris* self = ctx->self;
 
     self->players_.clear();
     GVariantIter* iter = nullptr;
@@ -183,6 +201,16 @@ void MediaMpris::OnListNamesDone(GObject* source, GAsyncResult* res, gpointer us
     }
     g_variant_iter_free(iter);
     g_variant_unref(ret);
+
+    // Prune stale owner mappings for players that vanished.
+    for (auto it = self->busToOwner_.begin(); it != self->busToOwner_.end();) {
+        if (std::find(self->players_.begin(), self->players_.end(), it->first) == self->players_.end()) {
+            self->ownerToBus_.erase(it->second);
+            it = self->busToOwner_.erase(it);
+        } else {
+            ++it;
+        }
+    }
 
     if (self->players_.empty()) {
         self->state_ = MediaState{};
@@ -199,13 +227,68 @@ void MediaMpris::OnListNamesDone(GObject* source, GAsyncResult* res, gpointer us
 
     // Keep current player if still present, and also probe others to prefer a playing player.
     for (const auto& p : self->players_) {
+        self->FetchNameOwner(p);
         self->FetchPlayerProps(p);
     }
 }
 
+void MediaMpris::FetchNameOwner(const std::string& busName) {
+    if (!bus_ || !started_) return;
+    auto* ctx = new PlayerQueryCtx{this, alive_, busName};
+    g_dbus_connection_call(
+        bus_,
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "GetNameOwner",
+        g_variant_new("(s)", busName.c_str()),
+        G_VARIANT_TYPE("(s)"),
+        G_DBUS_CALL_FLAGS_NONE,
+        1500,
+        cancellable_,
+        &MediaMpris::OnGetNameOwnerDone,
+        ctx);
+}
+
+void MediaMpris::OnGetNameOwnerDone(GObject* source, GAsyncResult* res, gpointer userData) {
+    std::unique_ptr<PlayerQueryCtx> ctx(static_cast<PlayerQueryCtx*>(userData));
+    GError* err = nullptr;
+    GVariant* ret = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), res, &err);
+    if (err) {
+        g_error_free(err);
+        return;
+    }
+    if (!ctx->alive || !ctx->alive->load() || !ctx->self->started_) {
+        g_variant_unref(ret);
+        return;
+    }
+    MediaMpris* self = ctx->self;
+    const gchar* owner = nullptr;
+    g_variant_get(ret, "(&s)", &owner);
+    if (owner && owner[0] != '\0') {
+        if (auto oldIt = self->busToOwner_.find(ctx->busName); oldIt != self->busToOwner_.end()) {
+            self->ownerToBus_.erase(oldIt->second);
+        }
+        self->busToOwner_[ctx->busName] = owner;
+        self->ownerToBus_[owner] = ctx->busName;
+    }
+    g_variant_unref(ret);
+}
+
+std::string MediaMpris::ResolveBusName(const char* sender) const {
+    if (!sender || sender[0] == '\0') return {};
+    if (std::strncmp(sender, kMprisPrefix, std::strlen(kMprisPrefix)) == 0) {
+        return std::string(sender);
+    }
+    if (auto it = ownerToBus_.find(sender); it != ownerToBus_.end()) {
+        return it->second;
+    }
+    return {};
+}
+
 void MediaMpris::FetchPlayerProps(const std::string& busName) {
     if (!bus_ || !started_) return;
-    auto* ctx = new PlayerQueryCtx{this, busName, false};
+    auto* ctx = new PlayerQueryCtx{this, alive_, busName};
     g_dbus_connection_call(
         bus_,
         busName.c_str(),
@@ -222,22 +305,19 @@ void MediaMpris::FetchPlayerProps(const std::string& busName) {
 }
 
 void MediaMpris::OnGetAllDone(GObject* source, GAsyncResult* res, gpointer userData) {
-    auto* ctx = static_cast<PlayerQueryCtx*>(userData);
+    std::unique_ptr<PlayerQueryCtx> ctx(static_cast<PlayerQueryCtx*>(userData));
     GError* err = nullptr;
     GVariant* ret = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), res, &err);
     if (err) {
         g_error_free(err);
-        delete ctx;
+        return;
+    }
+    if (!ctx->alive || !ctx->alive->load() || !ctx->self->started_) {
+        g_variant_unref(ret);
         return;
     }
     MediaMpris* self = ctx->self;
     const std::string busName = std::move(ctx->busName);
-    delete ctx;
-
-    if (!self->started_) {
-        g_variant_unref(ret);
-        return;
-    }
 
     GVariant* dict = g_variant_get_child_value(ret, 0);
 
@@ -266,7 +346,7 @@ void MediaMpris::OnGetAllDone(GObject* source, GAsyncResult* res, gpointer userD
         self->ApplyPropertiesDict(dict, true);
 
         if (isNewPlayer) {
-            auto* idCtx = new PlayerQueryCtx{self, busName, false};
+            auto* idCtx = new PlayerQueryCtx{self, self->alive_, busName};
             g_dbus_connection_call(
                 self->bus_,
                 busName.c_str(),
@@ -289,19 +369,19 @@ void MediaMpris::OnGetAllDone(GObject* source, GAsyncResult* res, gpointer userD
 }
 
 void MediaMpris::OnGetIdentityDone(GObject* source, GAsyncResult* res, gpointer userData) {
-    auto* ctx = static_cast<PlayerQueryCtx*>(userData);
+    std::unique_ptr<PlayerQueryCtx> ctx(static_cast<PlayerQueryCtx*>(userData));
     GError* err = nullptr;
     GVariant* ret = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), res, &err);
     if (err) {
         g_error_free(err);
-        delete ctx;
+        return;
+    }
+    if (!ctx->alive || !ctx->alive->load() || !ctx->self->started_) {
+        g_variant_unref(ret);
         return;
     }
     MediaMpris* self = ctx->self;
-    const std::string busName = std::move(ctx->busName);
-    delete ctx;
-
-    if (self->started_ && self->state_.busName == busName) {
+    if (self->state_.busName == ctx->busName) {
         GVariant* val = nullptr;
         g_variant_get(ret, "(v)", &val);
         if (val && g_variant_is_of_type(val, G_VARIANT_TYPE_STRING)) {
@@ -438,14 +518,27 @@ void MediaMpris::OnNameOwnerChanged(GDBusConnection* /*conn*/,
                                     const gchar* /*signalName*/,
                                     GVariant* parameters,
                                     gpointer userData) {
-    auto* self = static_cast<MediaMpris*>(userData);
-    if (!self->started_) return;
+    auto* ctx = static_cast<AliveCtx*>(userData);
+    if (!ctx || !ctx->alive || !ctx->alive->load() || !ctx->self->started_) return;
+    MediaMpris* self = ctx->self;
     const gchar* name = nullptr;
     const gchar* oldOwner = nullptr;
     const gchar* newOwner = nullptr;
     g_variant_get(parameters, "(&s&s&s)", &name, &oldOwner, &newOwner);
     if (!name || std::strncmp(name, kMprisPrefix, std::strlen(kMprisPrefix)) != 0) {
         return;
+    }
+    if (oldOwner && oldOwner[0] != '\0') {
+        self->ownerToBus_.erase(oldOwner);
+    }
+    if (newOwner && newOwner[0] != '\0') {
+        if (auto oldIt = self->busToOwner_.find(name); oldIt != self->busToOwner_.end()) {
+            self->ownerToBus_.erase(oldIt->second);
+        }
+        self->busToOwner_[name] = newOwner;
+        self->ownerToBus_[newOwner] = name;
+    } else {
+        self->busToOwner_.erase(name);
     }
     self->Refresh();
 }
@@ -457,15 +550,17 @@ void MediaMpris::OnPropertiesChanged(GDBusConnection* /*conn*/,
                                      const gchar* /*signalName*/,
                                      GVariant* parameters,
                                      gpointer userData) {
-    auto* self = static_cast<MediaMpris*>(userData);
-    if (!self->started_) return;
+    auto* ctx = static_cast<AliveCtx*>(userData);
+    if (!ctx || !ctx->alive || !ctx->alive->load() || !ctx->self->started_) return;
+    MediaMpris* self = ctx->self;
 
     const gchar* iface = nullptr;
     GVariant* changed = nullptr;
     GVariant* invalidated = nullptr;
     g_variant_get(parameters, "(&s@a{sv}@as)", &iface, &changed, &invalidated);
 
-    bool matchesActive = sender && self->state_.busName == sender;
+    const std::string resolved = self->ResolveBusName(sender);
+    const bool matchesActive = !resolved.empty() && self->state_.busName == resolved;
     if (!matchesActive) {
         GVariant* stVar = g_variant_lookup_value(changed, "PlaybackStatus", G_VARIANT_TYPE_STRING);
         if (stVar) {
@@ -474,7 +569,11 @@ void MediaMpris::OnPropertiesChanged(GDBusConnection* /*conn*/,
                 g_variant_unref(stVar);
                 g_variant_unref(changed);
                 g_variant_unref(invalidated);
-                self->FetchPlayerProps(sender ? std::string(sender) : std::string());
+                if (!resolved.empty()) {
+                    self->FetchPlayerProps(resolved);
+                } else {
+                    self->Refresh();
+                }
                 return;
             }
             g_variant_unref(stVar);
@@ -502,8 +601,11 @@ void MediaMpris::OnSeeked(GDBusConnection* /*conn*/,
                           const gchar* /*signalName*/,
                           GVariant* parameters,
                           gpointer userData) {
-    auto* self = static_cast<MediaMpris*>(userData);
-    if (!self->started_ || !sender || self->state_.busName != sender) return;
+    auto* ctx = static_cast<AliveCtx*>(userData);
+    if (!ctx || !ctx->alive || !ctx->alive->load() || !ctx->self->started_) return;
+    MediaMpris* self = ctx->self;
+    const std::string resolved = self->ResolveBusName(sender);
+    if (resolved.empty() || self->state_.busName != resolved) return;
     gint64 posUs = 0;
     g_variant_get(parameters, "(x)", &posUs);
     self->state_.positionMs = std::max<int64_t>(0, posUs / 1000);
@@ -513,7 +615,7 @@ void MediaMpris::OnSeeked(GDBusConnection* /*conn*/,
 
 void MediaMpris::PollPosition() {
     if (!bus_ || !started_ || !state_.active || state_.busName.empty()) return;
-    auto* ctx = new PlayerQueryCtx{this, state_.busName, false};
+    auto* ctx = new PlayerQueryCtx{this, alive_, state_.busName};
     g_dbus_connection_call(
         bus_,
         state_.busName.c_str(),
@@ -530,19 +632,19 @@ void MediaMpris::PollPosition() {
 }
 
 void MediaMpris::OnGetPositionDone(GObject* source, GAsyncResult* res, gpointer userData) {
-    auto* ctx = static_cast<PlayerQueryCtx*>(userData);
+    std::unique_ptr<PlayerQueryCtx> ctx(static_cast<PlayerQueryCtx*>(userData));
     GError* err = nullptr;
     GVariant* ret = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), res, &err);
     if (err) {
         g_error_free(err);
-        delete ctx;
+        return;
+    }
+    if (!ctx->alive || !ctx->alive->load() || !ctx->self->started_) {
+        g_variant_unref(ret);
         return;
     }
     MediaMpris* self = ctx->self;
-    const std::string busName = std::move(ctx->busName);
-    delete ctx;
-
-    if (self->started_ && self->state_.busName == busName) {
+    if (self->state_.busName == ctx->busName) {
         GVariant* val = nullptr;
         g_variant_get(ret, "(v)", &val);
         if (val && g_variant_is_of_type(val, G_VARIANT_TYPE_INT64)) {

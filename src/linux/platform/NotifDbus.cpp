@@ -47,6 +47,7 @@ NotifDbus::~NotifDbus() {
 void NotifDbus::Start(bool listenEnabled, OnNotifCallback onNotif, OnChangedCallback onChanged) {
     if (started_) return;
     started_ = true;
+    alive_ = std::make_shared<std::atomic<bool>>(true);
     listenEnabled_ = listenEnabled;
     onNotif_ = std::move(onNotif);
     onChanged_ = std::move(onChanged);
@@ -58,6 +59,7 @@ void NotifDbus::Start(bool listenEnabled, OnNotifCallback onNotif, OnChangedCall
 void NotifDbus::Stop() {
     if (!started_) return;
     started_ = false;
+    if (alive_) alive_->store(false);
     StopMonitor();
     onNotif_ = nullptr;
     onChanged_ = nullptr;
@@ -110,6 +112,7 @@ void NotifDbus::StartMonitor() {
     }
     // Use a dedicated connection because BecomeMonitor turns the connection into
     // a passive monitor that cannot issue normal method calls afterwards.
+    auto* ctx = new MonitorCtx{this, alive_};
     g_dbus_connection_new_for_address(
         addr,
         static_cast<GDBusConnectionFlags>(
@@ -118,7 +121,7 @@ void NotifDbus::StartMonitor() {
         nullptr,
         cancellable_,
         &NotifDbus::OnMonitorConnectDone,
-        this);
+        ctx);
     g_free(addr);
 }
 
@@ -137,20 +140,24 @@ void NotifDbus::StopMonitor() {
 }
 
 void NotifDbus::OnMonitorConnectDone(GObject* /*source*/, GAsyncResult* res, gpointer userData) {
+    std::unique_ptr<MonitorCtx> ctx(static_cast<MonitorCtx*>(userData));
     GError* err = nullptr;
     GDBusConnection* conn = g_dbus_connection_new_for_address_finish(res, &err);
     if (err) {
         g_error_free(err);
         return;
     }
-    auto* self = static_cast<NotifDbus*>(userData);
-    if (!self->started_ || !self->listenEnabled_) {
+    if (!ctx->alive || !ctx->alive->load() || !ctx->self->started_ || !ctx->self->listenEnabled_) {
         g_object_unref(conn);
         return;
     }
+    NotifDbus* self = ctx->self;
     self->monConn_ = conn;
     self->filterId_ = g_dbus_connection_add_filter(
-        self->monConn_, &NotifDbus::OnMonitorFilter, self, nullptr);
+        self->monConn_,
+        &NotifDbus::OnMonitorFilter,
+        new MonitorCtx{self, self->alive_},
+        +[](gpointer data) { delete static_cast<MonitorCtx*>(data); });
 
     GVariantBuilder b;
     g_variant_builder_init(&b, G_VARIANT_TYPE("as"));
@@ -168,18 +175,20 @@ void NotifDbus::OnMonitorConnectDone(GObject* /*source*/, GAsyncResult* res, gpo
         2000,
         self->cancellable_,
         &NotifDbus::OnBecomeMonitorDone,
-        self);
+        new MonitorCtx{self, self->alive_});
 }
 
 void NotifDbus::OnBecomeMonitorDone(GObject* source, GAsyncResult* res, gpointer userData) {
+    std::unique_ptr<MonitorCtx> ctx(static_cast<MonitorCtx*>(userData));
     GError* err = nullptr;
     GVariant* ret = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), res, &err);
     if (ret) g_variant_unref(ret);
     if (err) {
         // Bus policy may disallow BecomeMonitor; fall back cleanly to local notifications only.
         g_error_free(err);
-        auto* self = static_cast<NotifDbus*>(userData);
-        self->StopMonitor();
+        if (ctx->alive && ctx->alive->load()) {
+            ctx->self->StopMonitor();
+        }
     }
 }
 
@@ -187,6 +196,8 @@ GDBusMessage* NotifDbus::OnMonitorFilter(GDBusConnection* /*conn*/,
                                          GDBusMessage* message,
                                          gboolean incoming,
                                          gpointer userData) {
+    auto* ctx = static_cast<MonitorCtx*>(userData);
+    if (!ctx || !ctx->alive || !ctx->alive->load()) return message;
     if (!incoming) return message;
     if (g_dbus_message_get_message_type(message) != G_DBUS_MESSAGE_TYPE_METHOD_CALL) {
         return message;
@@ -231,7 +242,8 @@ GDBusMessage* NotifDbus::OnMonitorFilter(GDBusConnection* /*conn*/,
     }
 
     auto* inc = new IncomingNotif();
-    inc->self = static_cast<NotifDbus*>(userData);
+    inc->self = ctx->self;
+    inc->alive = ctx->alive;
     inc->appName = appName ? appName : "";
     inc->appIcon = appIcon ? appIcon : "";
     inc->summary = summary ? StripMarkupLite(summary) : "";
@@ -243,7 +255,7 @@ GDBusMessage* NotifDbus::OnMonitorFilter(GDBusConnection* /*conn*/,
 
 gboolean NotifDbus::DispatchIncomingIdle(gpointer userData) {
     auto* inc = static_cast<IncomingNotif*>(userData);
-    if (inc->self && inc->self->started_) {
+    if (inc->alive && inc->alive->load() && inc->self && inc->self->started_) {
         inc->self->IngestNotification(inc->appName, inc->appIcon, inc->summary, inc->body, inc->urgency);
     }
     delete inc;

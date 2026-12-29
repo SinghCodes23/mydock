@@ -4,9 +4,12 @@
 
 #include <gio/gio.h>
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace mydock::linux_app {
@@ -72,6 +75,7 @@ private:
     static void OnBusReady(GObject* source, GAsyncResult* res, gpointer userData);
     static void OnListNamesDone(GObject* source, GAsyncResult* res, gpointer userData);
     static void OnGetAllDone(GObject* source, GAsyncResult* res, gpointer userData);
+    static void OnGetNameOwnerDone(GObject* source, GAsyncResult* res, gpointer userData);
     static void OnGetPositionDone(GObject* source, GAsyncResult* res, gpointer userData);
     static void OnGetIdentityDone(GObject* source, GAsyncResult* res, gpointer userData);
     static void OnNameOwnerChanged(GDBusConnection* conn,
@@ -97,12 +101,15 @@ private:
                          gpointer userData);
 
     void FetchPlayerProps(const std::string& busName);
+    void FetchNameOwner(const std::string& busName);
+    std::string ResolveBusName(const char* sender) const;
     void ApplyPropertiesDict(GVariant* dict, bool isFullSnapshot);
     void ApplyMetadata(GVariant* metaDict);
     void CallPlayerMethod(const char* method, GVariant* params = nullptr);
     void SetPlayerProperty(const char* prop, GVariant* value);
     void EmitChange();
 
+    std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(false);
     GDBusConnection* bus_ = nullptr;
     GCancellable* cancellable_ = nullptr;
     guint subNameOwner_ = 0;
@@ -110,6 +117,8 @@ private:
     guint subSeeked_ = 0;
 
     std::vector<std::string> players_;
+    std::unordered_map<std::string, std::string> ownerToBus_;
+    std::unordered_map<std::string, std::string> busToOwner_;
     std::string trackId_;
     MediaState state_;
     ChangeCallback onChange_;

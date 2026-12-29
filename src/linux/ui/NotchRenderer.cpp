@@ -622,7 +622,21 @@ NotchBounds NotchRenderer::Draw(cairo_t* cr, const NotchViewState& st) {
 void NotchRenderer::DrawCollapsedPill(cairo_t* cr, const NotchBounds& b, const NotchViewState& st) {
     const double cy = b.y + b.h * 0.5;
 
-    // Priority 1: Active notification banner
+    // Priority 1: Finished-timer alert (highest priority per docs/PRIORITY.md)
+    if (st.timer.alertActive) {
+        DrawText(cr, "Timer done  ·  " + st.timer.formatted, b.x + 16.0, b.y, b.w - 32.0, b.h,
+                 12.0, true, 1.0, 0.48, 0.44, 1.0, TextAlign::Center, true);
+        return;
+    }
+
+    // Priority 2: Transient status toast
+    if (!st.statusToast.empty()) {
+        DrawText(cr, st.statusToast, b.x + 16.0, b.y, b.w - 32.0, b.h,
+                 12.0, true, 0.96, 0.96, 0.98, 1.0, TextAlign::Center);
+        return;
+    }
+
+    // Priority 3: Active notification banner (respects Do Not Disturb)
     if (st.activeBanner && !st.dnd) {
         const NotifItem& n = *st.activeBanner;
         DrawBellIcon(cr, b.x + 20.0, cy, 13.0, 0.98, 0.80, 0.28, 1.0);
@@ -638,13 +652,6 @@ void NotchRenderer::DrawCollapsedPill(cairo_t* cr, const NotchBounds& b, const N
         DrawText(cr, line, b.x + 36.0, b.y, b.w - 64.0, b.h, 12.0, true, 0.96, 0.96, 0.97, 1.0);
         AddHit(b.x + b.w - 28.0, b.y, 24.0, b.h, HitId::NotifCloseBanner);
         DrawText(cr, "×", b.x + b.w - 26.0, b.y, 20.0, b.h, 13.0, false, 0.70, 0.70, 0.74, 1.0, TextAlign::Center);
-        return;
-    }
-
-    // Priority 2: Timer alert active
-    if (st.timer.alertActive) {
-        DrawText(cr, "Timer done  ·  " + st.timer.formatted, b.x + 16.0, b.y, b.w - 32.0, b.h,
-                 12.0, true, 1.0, 0.48, 0.44, 1.0, TextAlign::Center, true);
         return;
     }
 
@@ -982,7 +989,7 @@ void NotchRenderer::DrawClockSlide(cairo_t* cr, double x, double y, double w, do
 
     // Big time readout
     const double rx = x + 158.0;
-    const std::string display = st.digitInputActive ? (st.digitInputBuf + "_") : st.timer.formatted;
+    const std::string display = st.timerEditing ? (st.timer.formatted + "_") : st.timer.formatted;
     DrawText(cr, display, rx, y + 40.0, w - 168.0, 48.0, 38.0, true,
              st.timer.alertActive ? 1.0 : 0.97,
              st.timer.alertActive ? 0.45 : 0.97,
@@ -1071,12 +1078,16 @@ void NotchRenderer::DrawClipboardSlide(cairo_t* cr, double x, double y, double w
             DrawText(cr, "Clear", ax, tabY, 58.0, 26.0, 11.5, false, 0.90, 0.90, 0.92, 1.0, TextAlign::Center);
             AddHit(ax, tabY, 58.0, 26.0, HitId::ShelfClear);
 
-            ax -= 64.0;
-            RoundedRect(cr, ax, tabY, 56.0, 26.0, 13.0);
+            const std::string zipLabel = st.selectedIds.empty()
+                                             ? std::string("Zip")
+                                             : ("Zip " + std::to_string(st.selectedIds.size()));
+            const double zipW = st.selectedIds.empty() ? 56.0 : 68.0;
+            ax -= (zipW + 8.0);
+            RoundedRect(cr, ax, tabY, zipW, 26.0, 13.0);
             cairo_set_source_rgba(cr, 0.96, 0.96, 0.98, 1.0);
             cairo_fill(cr);
-            DrawText(cr, "Zip", ax, tabY, 56.0, 26.0, 11.5, true, 0.05, 0.05, 0.06, 1.0, TextAlign::Center);
-            AddHit(ax, tabY, 56.0, 26.0, HitId::ShelfZip);
+            DrawText(cr, zipLabel, ax, tabY, zipW, 26.0, 11.5, true, 0.05, 0.05, 0.06, 1.0, TextAlign::Center);
+            AddHit(ax, tabY, zipW, 26.0, HitId::ShelfZip);
         }
     } else {
         ax -= 58.0;
@@ -1239,11 +1250,22 @@ void NotchRenderer::DrawControlsSlide(cairo_t* cr, double x, double y, double w,
     RoundedRect(cr, x, briY, leftW, 34.0, 12.0);
     cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.07);
     cairo_fill(cr);
-    DrawSunIcon(cr, x + 20.0, briY + 17.0, 14.0, 0.98, 0.82, 0.36, 1.0);
-    DrawSlider(cr, x + 42.0, briY + 10.0, leftW - 92.0, 14.0, st.brightnessPct / 100.0, 0.98, 0.82, 0.36);
-    AddHit(x + 38.0, briY + 2.0, leftW - 84.0, 30.0, HitId::BrightSlider);
-    DrawText(cr, std::to_string(st.brightnessPct) + "%", x + leftW - 44.0, briY, 36.0, 34.0, 11.0, true,
-             0.76, 0.76, 0.80, 1.0, TextAlign::Right, true, false);
+    const bool hasBrightness = (st.brightnessPct >= 0);
+    DrawSunIcon(cr, x + 20.0, briY + 17.0, 14.0,
+                hasBrightness ? 0.98 : 0.48,
+                hasBrightness ? 0.82 : 0.48,
+                hasBrightness ? 0.36 : 0.52,
+                hasBrightness ? 1.0 : 0.65);
+    DrawSlider(cr, x + 42.0, briY + 10.0, leftW - 92.0, 14.0,
+               hasBrightness ? (st.brightnessPct / 100.0) : 0.0,
+               0.98, 0.82, 0.36);
+    if (hasBrightness) {
+        AddHit(x + 38.0, briY + 2.0, leftW - 84.0, 30.0, HitId::BrightSlider);
+    }
+    DrawText(cr, hasBrightness ? (std::to_string(st.brightnessPct) + "%") : std::string("N/A"),
+             x + leftW - 44.0, briY, 36.0, 34.0, 11.0, true,
+             hasBrightness ? 0.76 : 0.48, hasBrightness ? 0.76 : 0.48, hasBrightness ? 0.80 : 0.52,
+             1.0, TextAlign::Right, true, false);
 
     // Right 2×2 quick toggles + Lock & Settings row
     const double tGap = 8.0;

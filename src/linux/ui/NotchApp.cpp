@@ -166,6 +166,9 @@ NotchApp::~NotchApp() {
         gtk_widget_unparent(popover_);
         popover_ = nullptr;
     }
+    if (sysInfoThread_.joinable()) {
+        sysInfoThread_.join();
+    }
     http_.Shutdown();
     media_.Stop();
     notif_.Stop();
@@ -200,7 +203,7 @@ int NotchApp::Run(int argc, char** argv) {
     shelf_.SetDropLimit(config_.autoCleanAfterDrops);
     timer_.ConfigureFocus(config_.focusWorkMin, config_.focusBreakMin, config_.focusLongMin);
     launcher_.SetWebPrefixes(config_.webPrefixes);
-    launcher_.ScanDesktopEntries(config_.searchFolders);
+    launcher_.ScanDesktopEntries();
 
     app_ = gtk_application_new("io.github.singhcodes23.mydock", G_APPLICATION_NON_UNIQUE);
     g_signal_connect(app_, "activate", G_CALLBACK(&NotchApp::OnActivate), this);
@@ -313,6 +316,9 @@ void NotchApp::OnActivate(GtkApplication* /*app*/, gpointer userData) {
 void NotchApp::OnShutdown(GtkApplication* /*app*/, gpointer userData) {
     auto* self = static_cast<NotchApp*>(userData);
     self->alive_->store(false);
+    if (self->sysInfoThread_.joinable()) {
+        self->sysInfoThread_.join();
+    }
     self->http_.Shutdown();
     self->media_.Stop();
     self->notif_.Stop();
@@ -388,12 +394,14 @@ void NotchApp::ApplyLayerShellAndMonitor() {
 #ifdef MYDOCK_HAS_LAYER_SHELL
     if (gtk_layer_is_supported()) {
         anchoredTop_ = true;
-        gtk_layer_init_for_window(GTK_WINDOW(window_));
-        gtk_layer_set_namespace(GTK_WINDOW(window_), "mydock");
-        gtk_layer_set_layer(GTK_WINDOW(window_), GTK_LAYER_SHELL_LAYER_OVERLAY);
-        gtk_layer_set_anchor(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_TOP, TRUE);
-        gtk_layer_set_exclusive_zone(GTK_WINDOW(window_), 0);
-        gtk_layer_set_keyboard_mode(GTK_WINDOW(window_), GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
+        if (!gtk_layer_is_layer_window(GTK_WINDOW(window_))) {
+            gtk_layer_init_for_window(GTK_WINDOW(window_));
+            gtk_layer_set_namespace(GTK_WINDOW(window_), "mydock");
+            gtk_layer_set_layer(GTK_WINDOW(window_), GTK_LAYER_SHELL_LAYER_OVERLAY);
+            gtk_layer_set_anchor(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_TOP, TRUE);
+            gtk_layer_set_exclusive_zone(GTK_WINDOW(window_), 0);
+            gtk_layer_set_keyboard_mode(GTK_WINDOW(window_), GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
+        }
 
         if (config_.offsetX >= 0) {
             gtk_layer_set_margin(GTK_WINDOW(window_), GTK_LAYER_SHELL_EDGE_LEFT, config_.offsetX * 2);
@@ -426,8 +434,8 @@ void NotchApp::UpdateKeyboardMode() {
     if (anchoredTop_ && window_) {
         gtk_layer_set_keyboard_mode(
             GTK_WINDOW(window_),
-            launcherOpen_ ? GTK_LAYER_SHELL_KEYBOARD_MODE_ON_DEMAND
-                          : GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
+            (launcherOpen_ || expanded_) ? GTK_LAYER_SHELL_KEYBOARD_MODE_ON_DEMAND
+                                         : GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
     }
 #endif
 }
@@ -525,13 +533,16 @@ void NotchApp::UpdateSpringTargets() {
     double targetW = kCollapsedBaseW;
     const NotifItem* banner = notif_.ActiveBanner(nowUs);
     const TimerSnapshot ts = timer_.Snapshot();
-    if (banner && !notif_.IsDnd()) {
-        targetW = 410.0;
-    } else if (ts.alertActive) {
+    const bool mediaActive = media_.State().active && !IsMediaStale(nowUs);
+    if (ts.alertActive) {
         targetW = 280.0;
-    } else if (media_.State().playing && config_.showLyricsOnMinimizedDock && !lyrics_.empty()) {
+    } else if (nowUs < toastUntilUs_ && !statusToast_.empty()) {
+        targetW = 300.0;
+    } else if (banner && !notif_.IsDnd()) {
+        targetW = 410.0;
+    } else if (mediaActive && media_.State().playing && config_.showLyricsOnMinimizedDock && !lyrics_.empty()) {
         targetW = 360.0;
-    } else if (media_.State().playing) {
+    } else if (mediaActive && media_.State().playing) {
         targetW = 290.0;
     } else if (config_.showTimerOnMinimizedDock && timer_.HasActiveIndicator()) {
         targetW = 240.0;
@@ -576,6 +587,9 @@ void NotchApp::OnDraw(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int heig
     }
 
     st.media = self->media_.State();
+    if (self->IsMediaStale(nowUs)) {
+        st.media.active = false;
+    }
     st.albumArt = self->albumArt_;
     st.artR = self->artR_;
     st.artG = self->artG_;
@@ -589,8 +603,7 @@ void NotchApp::OnDraw(GtkDrawingArea* /*area*/, cairo_t* cr, int width, int heig
 
     st.timer = self->timer_.Snapshot();
     st.timerMode = st.timer.mode;
-    st.digitInputActive = self->digitInputActive_;
-    st.digitInputBuf = self->digitInputBuf_;
+    st.timerEditing = self->timer_.IsEditing();
 
     st.shelfItems = self->shelf_.Items();
     st.selectedIds = self->shelf_.Selected();
@@ -654,6 +667,7 @@ gboolean NotchApp::OnTick(GtkWidget* widget, GdkFrameClock* /*clock*/, gpointer 
     if (self->toastUntilUs_ > 0 && nowUs >= self->toastUntilUs_) {
         self->toastUntilUs_ = 0;
         self->statusToast_.clear();
+        self->UpdateSpringTargets();
         dirty = true;
     }
     if (self->timer_.HasActiveIndicator()) {
@@ -906,14 +920,15 @@ gboolean NotchApp::OnKeyPressed(GtkEventControllerKey* /*ctrl*/,
             return TRUE;
         }
         if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) {
+            if (self->launcherSel_ >= 0 && self->launcherSel_ < static_cast<int>(self->launcherResults_.size())) {
+                self->ExecuteLauncherItem(self->launcherResults_[self->launcherSel_]);
+                return TRUE;
+            }
             if (self->launcherCalcActive_ && !self->launcherAnswer_.empty()) {
                 self->CopyToClipboard(self->launcherAnswer_);
                 self->ShowToast("Copied " + self->launcherAnswer_);
                 self->CloseLauncher();
                 return TRUE;
-            }
-            if (self->launcherSel_ >= 0 && self->launcherSel_ < static_cast<int>(self->launcherResults_.size())) {
-                self->ExecuteLauncherItem(self->launcherResults_[self->launcherSel_]);
             }
             return TRUE;
         }
@@ -943,7 +958,15 @@ gboolean NotchApp::OnKeyPressed(GtkEventControllerKey* /*ctrl*/,
         return TRUE;
     }
 
+    const std::string curSlide = (self->activeSlideIdx_ < static_cast<int>(self->activeSlides_.size()))
+                                     ? self->activeSlides_[self->activeSlideIdx_]
+                                     : "";
     if (keyval == GDK_KEY_Escape) {
+        if (self->expanded_ && curSlide == "clock" && self->timer_.IsEditing()) {
+            self->timer_.CancelDigitInput();
+            gtk_widget_queue_draw(self->drawingArea_);
+            return TRUE;
+        }
         if (self->notifOpen_) {
             self->notifOpen_ = false;
             self->UpdateSpringTargets();
@@ -955,23 +978,25 @@ gboolean NotchApp::OnKeyPressed(GtkEventControllerKey* /*ctrl*/,
     }
 
     // Timer direct digit input on Clock slide
-    const std::string curSlide = (self->activeSlideIdx_ < static_cast<int>(self->activeSlides_.size()))
-                                     ? self->activeSlides_[self->activeSlideIdx_]
-                                     : "";
     if (self->expanded_ && curSlide == "clock") {
         if (keyval >= GDK_KEY_0 && keyval <= GDK_KEY_9) {
-            const int d = static_cast<int>(keyval - GDK_KEY_0);
-            self->timer_.InputDigit(d);
-            self->digitInputActive_ = true;
-            if (self->digitInputBuf_.size() < 6) self->digitInputBuf_.push_back(static_cast<char>('0' + d));
+            self->timer_.InputDigit(static_cast<int>(keyval - GDK_KEY_0));
+            gtk_widget_queue_draw(self->drawingArea_);
+            return TRUE;
+        }
+        if (keyval >= GDK_KEY_KP_0 && keyval <= GDK_KEY_KP_9) {
+            self->timer_.InputDigit(static_cast<int>(keyval - GDK_KEY_KP_0));
+            gtk_widget_queue_draw(self->drawingArea_);
+            return TRUE;
+        }
+        if (keyval == GDK_KEY_BackSpace && self->timer_.IsEditing()) {
+            self->timer_.BackspaceDigit();
             gtk_widget_queue_draw(self->drawingArea_);
             return TRUE;
         }
         if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) {
-            if (self->digitInputActive_) {
+            if (self->timer_.IsEditing()) {
                 self->timer_.CommitDigitInput();
-                self->digitInputActive_ = false;
-                self->digitInputBuf_.clear();
             } else {
                 self->timer_.ToggleRun();
             }
@@ -1226,8 +1251,22 @@ void NotchApp::HandleHitClick(const HitRect& hit, double /*x*/, double /*y*/) {
             shelf_.Remove(hit.data);
             break;
         case HitId::ShelfZip: {
-            const std::string zip = shelf_.CreateZip("mydock-bundle");
-            ShowToast(zip.empty() ? "Zip failed" : "Created zip archive");
+            std::vector<uint32_t> selIds;
+            const auto& sel = shelf_.Selected();
+            if (!sel.empty()) {
+                for (const auto& item : shelf_.Items()) {
+                    if (sel.count(item.id) > 0) {
+                        selIds.push_back(item.id);
+                    }
+                }
+            }
+            const std::string zip = shelf_.CreateZip("", selIds);
+            if (!zip.empty()) {
+                shelf_.ClearSelection();
+                ShowToast("Created zip archive");
+            } else {
+                ShowToast("Zip failed");
+            }
             break;
         }
         case HitId::ShelfClear:
@@ -1303,6 +1342,7 @@ void NotchApp::HandleSliderDrag(HitId id, double x) {
         audio_.volumePct = pct;
         audio_.muted = (pct == 0);
     } else if (id == HitId::BrightSlider) {
+        if (brightnessPct_ < 0) return;
         const int pct = std::clamp(static_cast<int>(std::lround(frac * 100.0)), 5, 100);
         sysInfo_.SetBrightnessPercent(pct);
         brightnessPct_ = pct;
@@ -1436,12 +1476,37 @@ void NotchApp::FetchLyricsIfNeeded(bool force) {
 }
 
 void NotchApp::RefreshSysInfo() {
-    cpuPct_ = sysInfo_.CpuPercent();
-    ramPct_ = sysInfo_.RamPercent();
-    battery_ = sysInfo_.BatteryStatus();
-    brightnessPct_ = sysInfo_.BrightnessPercent();
-    audio_ = sysInfo_.GetAudioState();
-    radios_ = sysInfo_.GetRadioState();
+    if (sysInfoBusy_.exchange(true)) return;
+    if (sysInfoThread_.joinable()) {
+        sysInfoThread_.join();
+    }
+    sysInfoThread_ = std::thread([this] {
+        SysInfoSnapshot snap;
+        snap.cpuPct = sysInfo_.CpuPercent();
+        snap.ramPct = sysInfo_.RamPercent();
+        snap.battery = sysInfo_.BatteryStatus();
+        snap.brightnessPct = sysInfo_.BrightnessPercent();
+        snap.audio = sysInfo_.GetAudioState();
+        snap.radios = sysInfo_.GetRadioState();
+        sysInfoBusy_.store(false);
+        PostToMain([this, snap = std::move(snap)]() {
+            cpuPct_ = snap.cpuPct;
+            ramPct_ = snap.ramPct;
+            battery_ = snap.battery;
+            brightnessPct_ = snap.brightnessPct;
+            audio_ = snap.audio;
+            radios_ = snap.radios;
+            if (drawingArea_) gtk_widget_queue_draw(drawingArea_);
+        });
+    });
+}
+
+bool NotchApp::IsMediaStale(int64_t nowUs) const {
+    const MediaState& ms = media_.State();
+    if (!ms.active || ms.playing || config_.mediaStaleMin <= 0 || ms.lastActivityUs <= 0) {
+        return false;
+    }
+    return (nowUs - ms.lastActivityUs) >= static_cast<int64_t>(config_.mediaStaleMin) * 60LL * 1000000LL;
 }
 
 void NotchApp::ReloadConfig() {
@@ -1458,7 +1523,6 @@ void NotchApp::ReloadConfig() {
     notif_.SetListenEnabled(config_.notifListen);
     notif_.SetRules(config_.notifRules);
     launcher_.SetWebPrefixes(config_.webPrefixes);
-    launcher_.ScanDesktopEntries(config_.searchFolders);
 
     ApplyLayerShellAndMonitor();
     UpdateSpringTargets();
@@ -1468,6 +1532,7 @@ void NotchApp::ReloadConfig() {
 void NotchApp::ShowToast(const std::string& msg, int durationMs) {
     statusToast_ = msg;
     toastUntilUs_ = g_get_monotonic_time() + static_cast<int64_t>(durationMs) * 1000LL;
+    UpdateSpringTargets();
     if (drawingArea_) gtk_widget_queue_draw(drawingArea_);
 }
 
@@ -1528,7 +1593,7 @@ void NotchApp::ExecuteLauncherItem(const LItem& item) {
         return;
     }
     if (item.kind == LKind::Command || item.kind == LKind::Power) {
-        HandleCommand(item.cmd);
+        HandleCommand(item.cmd, item.num);
         CloseLauncher();
         return;
     }
@@ -1554,7 +1619,7 @@ void NotchApp::ExecuteLauncherItem(const LItem& item) {
     }
 }
 
-void NotchApp::HandleCommand(int lcmd) {
+void NotchApp::HandleCommand(int lcmd, double num) {
     switch (lcmd) {
         case kCmdPlayPause: media_.PlayPause(); break;
         case kCmdNext: media_.Next(); break;
@@ -1569,7 +1634,11 @@ void NotchApp::HandleCommand(int lcmd) {
             break;
         case kCmdHide: SetVisible(!visible_); break;
         case kCmdTimer:
-            timer_.SetMode(TimerMode::Timer);
+            if (num > 0.0) {
+                timer_.StartDurationMs(static_cast<int64_t>(num));
+            } else {
+                timer_.SetMode(TimerMode::Timer);
+            }
             SwitchToSlide("clock");
             SetExpanded(true);
             break;
@@ -1609,10 +1678,9 @@ void NotchApp::SetExpanded(bool expand) {
     if (!expand) {
         launcherOpen_ = false;
         notifOpen_ = false;
-        digitInputActive_ = false;
-        digitInputBuf_.clear();
-        UpdateKeyboardMode();
+        timer_.CancelDigitInput();
     }
+    UpdateKeyboardMode();
     UpdateSpringTargets();
     if (drawingArea_) gtk_widget_queue_draw(drawingArea_);
 }

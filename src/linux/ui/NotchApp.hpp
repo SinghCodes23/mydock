@@ -24,6 +24,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace mydock::linux_app {
@@ -119,7 +120,17 @@ private:
     void PostToMain(std::function<void()> fn);
     void SetExpanded(bool expand);
     void SetVisible(bool visible);
-    void HandleCommand(int lcmd);
+    void HandleCommand(int lcmd, double num = 0.0);
+    bool IsMediaStale(int64_t nowUs) const;
+
+    struct SysInfoSnapshot {
+        int cpuPct = 0;
+        int ramPct = 0;
+        BatteryInfo battery{};
+        int brightnessPct = -1;
+        AudioState audio{};
+        RadioState radios{};
+    };
 
     InitialAction initialAction_;
     std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
@@ -196,18 +207,16 @@ private:
     bool lyricsLoading_ = false;
     std::string lyricsError_;
 
-    // Timer digit input
-    bool digitInputActive_ = false;
-    std::string digitInputBuf_;
-
     // Telemetry cache
     int cpuPct_ = 0;
     int ramPct_ = 0;
     BatteryInfo battery_{};
-    int brightnessPct_ = 80;
+    int brightnessPct_ = -1;
     AudioState audio_{};
     RadioState radios_{};
     int periodicTickCount_ = 0;
+    std::atomic<bool> sysInfoBusy_{false};
+    std::thread sysInfoThread_;
 
     // Launcher state
     bool launcherOpen_ = false;

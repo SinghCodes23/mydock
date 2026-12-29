@@ -26,6 +26,7 @@ add_library(mydock_linux_core STATIC
   core/LauncherCore.cpp
   core/LyricsParser.cpp
   core/SysInfo.cpp
+  platform/IpcServer.cpp
   "${MYDOCK_MINIZ_C}"
 )
 target_include_directories(mydock_linux_core PUBLIC
@@ -52,7 +53,6 @@ if(MYDOCK_BUILD_GUI)
 
   add_executable(mydock
     main.cpp
-    platform/IpcServer.cpp
     platform/MediaMpris.cpp
     platform/NotifDbus.cpp
     platform/HttpClient.cpp
@@ -63,6 +63,10 @@ if(MYDOCK_BUILD_GUI)
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_SOURCE_DIR}/src"
   )
+  if(GTK4_LAYER_SHELL_FOUND)
+    target_link_libraries(mydock PRIVATE PkgConfig::GTK4_LAYER_SHELL)
+    target_compile_definitions(mydock PRIVATE MYDOCK_HAS_LAYER_SHELL=1)
+  endif()
   target_link_libraries(mydock PRIVATE
     mydock_linux_core
     PkgConfig::GTK4
@@ -70,14 +74,9 @@ if(MYDOCK_BUILD_GUI)
     Threads::Threads
   )
   target_compile_options(mydock PRIVATE -Wall -Wextra)
-  if(GTK4_LAYER_SHELL_FOUND)
-    target_link_libraries(mydock PRIVATE PkgConfig::GTK4_LAYER_SHELL)
-    target_compile_definitions(mydock PRIVATE MYDOCK_HAS_LAYER_SHELL=1)
-  endif()
 
   add_executable(mydock-control
     control/main.cpp
-    platform/IpcServer.cpp
   )
   target_include_directories(mydock-control PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"

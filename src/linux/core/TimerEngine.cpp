@@ -147,6 +147,21 @@ void TimerEngine::SetPresetMinutes(int mins) {
     savedTimerMs_ = totalMs_ = remainMs_ = static_cast<int64_t>(clamped) * 60000LL;
 }
 
+void TimerEngine::StartDurationMs(int64_t ms) {
+    constexpr int64_t kMinMs = 1000LL;
+    constexpr int64_t kMaxMs = 24LL * 3600LL * 1000LL;
+    const int64_t clamped = std::clamp(ms, kMinMs, kMaxMs);
+    editing_ = false;
+    digitBuf_.clear();
+    alertActive_ = false;
+    overtimeMs_ = 0;
+    focusCompleted_ = false;
+    mode_ = TimerMode::Timer;
+    savedTimerMs_ = totalMs_ = remainMs_ = clamped;
+    running_ = true;
+    started_ = true;
+}
+
 void TimerEngine::AddMinute() {
     constexpr int64_t kOneMin = 60000LL;
     if (mode_ == TimerMode::Stopwatch) return;
@@ -214,6 +229,13 @@ void TimerEngine::InputDigit(int d) {
     if (digitBuf_.size() >= 6) return;
     if (digitBuf_.empty() && d == 0) return;
     digitBuf_.push_back(static_cast<char>('0' + d));
+}
+
+void TimerEngine::BackspaceDigit() {
+    if (!editing_) return;
+    if (!digitBuf_.empty()) {
+        digitBuf_.pop_back();
+    }
 }
 
 void TimerEngine::CommitDigitInput() {

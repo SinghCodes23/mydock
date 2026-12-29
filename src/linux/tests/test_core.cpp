@@ -6,12 +6,15 @@
 #include "core/SysInfo.hpp"
 #include "core/TimerEngine.hpp"
 #include "core/Version.hpp"
+#include "platform/IpcServer.hpp"
 
 #include "third_party/miniz.h"
 
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -20,6 +23,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -259,14 +263,37 @@ void TestTimerEngine() {
     t.InputDigit(5);
     t.InputDigit(0);
     t.InputDigit(0);
+    CHECK(t.IsEditing());
+    CHECK(t.Snapshot().formatted == "15:00");
+    t.BackspaceDigit();
+    CHECK(t.IsEditing());
+    CHECK(t.Snapshot().formatted == "1:50");
+    t.InputDigit(0);
     CHECK(t.Snapshot().formatted == "15:00");
     t.CommitDigitInput();
+    CHECK(!t.IsEditing());
     CHECK(t.Snapshot().displayMs == 15 * 60000LL);
 
     // Cancel digit input leaves previous value intact.
     t.InputDigit(9);
+    CHECK(t.IsEditing());
     t.CancelDigitInput();
+    CHECK(!t.IsEditing());
     CHECK(t.Snapshot().displayMs == 15 * 60000LL);
+
+    // StartDurationMs switches to Timer, clamps range, and starts immediately.
+    t.SetMode(TimerMode::Stopwatch);
+    t.StartDurationMs(500);  // clamped to 1000ms
+    CHECK(t.Snapshot().mode == TimerMode::Timer);
+    CHECK(t.Snapshot().running);
+    CHECK(t.Snapshot().displayMs == 1000LL);
+    t.StartDurationMs(99LL * 3600LL * 1000LL);  // clamped to 24h
+    CHECK(t.Snapshot().displayMs == 24LL * 3600LL * 1000LL);
+    t.StartDurationMs(90000LL);
+    CHECK(!t.Tick(30000LL));
+    CHECK(t.Snapshot().displayMs == 60000LL);
+    CHECK(t.Tick(60000LL));
+    CHECK(t.Snapshot().alertActive);
 
     // Preset + AddMinute + countdown + alert + overtime + dismiss.
     t.SetPresetMinutes(1);
@@ -385,6 +412,21 @@ void TestFileShelf() {
     }
     mz_zip_reader_end(&reader);
     CHECK(foundHello && foundNested);
+
+    // Selective zip: CreateZip("", {id1}) zips only id1 and generates default Archive_... name.
+    const std::string selZipPath = shelf.CreateZip("", {id1});
+    CHECK(!selZipPath.empty());
+    CHECK(fs::exists(selZipPath));
+    CHECK(fs::path(selZipPath).filename().string().rfind("Archive_", 0) == 0);
+    mz_zip_archive selReader{};
+    CHECK(mz_zip_reader_init_file(&selReader, selZipPath.c_str(), 0) == MZ_TRUE);
+    CHECK(mz_zip_reader_get_num_files(&selReader) == 1);
+    mz_zip_archive_file_stat selStat{};
+    CHECK(mz_zip_reader_file_stat(&selReader, 0, &selStat) == MZ_TRUE);
+    CHECK(std::string(selStat.m_filename) == "hello.txt");
+    mz_zip_reader_end(&selReader);
+    shelf.Remove(shelf.Items().back().id);
+    CHECK(!fs::exists(selZipPath));
 
     // RenameZip
     CHECK(shelf.RenameZip(zipId, "Renamed Archive"));
@@ -570,6 +612,106 @@ void TestLyricsParser() {
           "https://lrclib.net/api/get?artist_name=A&track_name=B");
     CHECK(BuildLrclibSearchUrl("Radiohead Creep") ==
           "https://lrclib.net/api/search?q=Radiohead%20Creep");
+
+    // Track title cleaning
+    CHECK(CleanTrackTitle("Song (Official Video) [HD]") == "Song");
+    CHECK(CleanTrackTitle("Track - Live | Topic") == "Track - Live");
+    CHECK(CleanTrackTitle("Plain") == "Plain");
+    CHECK(CleanTrackTitle("(Leading)") == "(Leading)");
+
+    // LRCLIB JSON selection
+    std::string picked;
+    bool isSynced = false;
+    const std::string getObj =
+        R"({"id":1,"duration":200,"syncedLyrics":"[00:01.00]Hello \"world\"\n[00:02.00]Caf\u00E9 \uD83C\uDFB5","plainLyrics":"fallback"})";
+    CHECK(PickBestLrclibResult(getObj, 201, picked, isSynced));
+    CHECK(isSynced);
+    CHECK(picked.find("Hello \"world\"\n") != std::string::npos);
+    CHECK(picked.find("Caf\xC3\xA9 \xF0\x9F\x8E\xB5") != std::string::npos);
+
+    // Array response picks closest synced duration within 8s.
+    const std::string searchArr =
+        R"([{"id":1,"duration":240,"syncedLyrics":"[00:01.00]Far"},
+            {"id":2,"duration":184,"syncedLyrics":"[00:01.00]Good"},
+            {"id":3,"duration":181,"syncedLyrics":"[00:01.00]Closest"}])";
+    CHECK(PickBestLrclibResult(searchArr, 180, picked, isSynced));
+    CHECK(isSynced && picked == "[00:01.00]Closest");
+
+    // Rejects synced lyrics whose duration differs by > 8s when no plainLyrics exist.
+    const std::string badDur =
+        R"([{"id":1,"duration":300,"syncedLyrics":"[00:01.00]Wrong","plainLyrics":null}])";
+    CHECK(!PickBestLrclibResult(badDur, 180, picked, isSynced));
+
+    // Falls back to plainLyrics when no valid synced lyrics exist.
+    const std::string plainOnly =
+        R"([{"id":1,"duration":300,"syncedLyrics":"[00:01.00]Wrong","plainLyrics":"Line A\nLine B"}])";
+    CHECK(PickBestLrclibResult(plainOnly, 180, picked, isSynced));
+    CHECK(!isSynced && picked == "Line A\nLine B");
+}
+
+struct EnvGuard {
+    std::string key;
+    std::string oldVal;
+    bool hadOld = false;
+    EnvGuard(const char* k, const std::string& val) : key(k) {
+        if (const char* cur = std::getenv(k)) {
+            hadOld = true;
+            oldVal = cur;
+        }
+        ::setenv(k, val.c_str(), 1);
+    }
+    ~EnvGuard() {
+        if (hadOld) ::setenv(key.c_str(), oldVal.c_str(), 1);
+        else ::unsetenv(key.c_str());
+    }
+};
+
+void TestIpcServer() {
+    const fs::path ipcDir = fs::path("/tmp") / ("md_ipc_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(ipcDir, ec);
+    fs::create_directories(ipcDir, ec);
+
+    {
+        EnvGuard env("XDG_RUNTIME_DIR", ipcDir.string());
+        IpcServer server1;
+        CHECK(server1.Start());
+        CHECK(server1.IsRunning());
+
+        // Second instance must fail to acquire flock.
+        IpcServer server2;
+        CHECK(!server2.Start());
+        CHECK(!server2.IsRunning());
+
+        // Client sends "ping" from another thread while server polls.
+        std::atomic<bool> done{false};
+        bool sentOk = false;
+        std::string reply;
+        std::thread client([&] {
+            sentOk = IpcClientSend("ping", &reply, 1000);
+            done.store(true);
+        });
+
+        int polls = 0;
+        while (!done.load() && polls < 100) {
+            server1.Poll([](const std::string& cmd) {
+                return (cmd == "ping") ? std::string("pong") : std::string("unknown");
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            ++polls;
+        }
+        client.join();
+        CHECK(sentOk);
+        CHECK(reply == "pong");
+
+        // Stop releases flock and socket so restart succeeds.
+        server1.Stop();
+        CHECK(!server1.IsRunning());
+        CHECK(server2.Start());
+        server2.Stop();
+    }
+
+    fs::remove_all(ipcDir, ec);
 }
 
 void TestSysInfo() {
@@ -601,6 +743,7 @@ int main() {
     TestFileShelf();
     TestLauncherCore();
     TestLyricsParser();
+    TestIpcServer();
     TestSysInfo();
 
     std::cout << "mydock_linux_tests: " << gPassed << " passed, " << gFailed << " failed\n";

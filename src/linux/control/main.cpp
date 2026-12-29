@@ -236,6 +236,12 @@ struct StrBind {
     std::string* field;
 };
 
+struct TextSaveBind {
+    ControlApp* ui;
+    std::vector<std::string>* field;
+    GtkTextBuffer* buf;
+};
+
 struct SlideAction {
     ControlApp* ui;
     size_t index;
@@ -247,20 +253,149 @@ struct FolderRemove {
     size_t index;
 };
 
+struct CmdBind {
+    ControlApp* ui;
+    const char* cmd;
+};
+
+template <typename T>
+void DeleteBind(gpointer data, GClosure*) {
+    delete static_cast<T*>(data);
+}
+
+void RebuildSlidesList(ControlApp* ui);
+void RebuildFoldersList(ControlApp* ui);
+void AddSearchFolderPath(ControlApp* ui, const char* path);
+
+gboolean OnBoolSwitchStateSet(GtkSwitch*, gboolean state, gpointer data) {
+    auto* b = static_cast<BoolBind*>(data);
+    *b->field = (state != FALSE);
+    b->ui->SaveAndReload();
+    return FALSE;
+}
+
+void OnSpinValueChanged(GtkSpinButton* s, gpointer data) {
+    auto* b = static_cast<IntBind*>(data);
+    *b->field = gtk_spin_button_get_value_as_int(s);
+    b->ui->SaveAndReload();
+}
+
+void OnEntryChanged(GtkEditable* ed, gpointer data) {
+    auto* b = static_cast<StrBind*>(data);
+    *b->field = gtk_editable_get_text(ed);
+    b->ui->SaveAndReload();
+}
+
+void OnTextListApplyClicked(GtkButton*, gpointer data) {
+    auto* b = static_cast<TextSaveBind*>(data);
+    GtkTextIter start;
+    GtkTextIter end;
+    gtk_text_buffer_get_bounds(b->buf, &start, &end);
+    gchar* txt = gtk_text_buffer_get_text(b->buf, &start, &end, FALSE);
+    *b->field = SplitLines(txt ? txt : "");
+    g_free(txt);
+    b->ui->SaveAndReload("List updated");
+}
+
+void OnSlideMoveClicked(GtkButton*, gpointer data) {
+    auto* a = static_cast<SlideAction*>(data);
+    if (a->delta < 0 && a->index > 0 && a->index < a->ui->cfg.slides.size()) {
+        std::swap(a->ui->cfg.slides[a->index], a->ui->cfg.slides[a->index - 1]);
+        a->ui->SaveAndReload();
+        RebuildSlidesList(a->ui);
+    } else if (a->delta > 0 && a->index + 1 < a->ui->cfg.slides.size()) {
+        std::swap(a->ui->cfg.slides[a->index], a->ui->cfg.slides[a->index + 1]);
+        a->ui->SaveAndReload();
+        RebuildSlidesList(a->ui);
+    }
+}
+
+gboolean OnSlideToggleStateSet(GtkSwitch*, gboolean state, gpointer data) {
+    auto* a = static_cast<SlideAction*>(data);
+    if (a->index < a->ui->cfg.slides.size()) {
+        a->ui->cfg.slides[a->index].enabled = (state != FALSE);
+        a->ui->SaveAndReload();
+    }
+    return FALSE;
+}
+
+void OnFolderRemoveClicked(GtkButton*, gpointer data) {
+    auto* r = static_cast<FolderRemove*>(data);
+    if (r->index < r->ui->cfg.searchFolders.size()) {
+        r->ui->cfg.searchFolders.erase(r->ui->cfg.searchFolders.begin() + static_cast<long>(r->index));
+        r->ui->SaveAndReload();
+        RebuildFoldersList(r->ui);
+    }
+}
+
+#if GTK_CHECK_VERSION(4, 10, 0)
+void OnFolderDialogSelected(GObject* source, GAsyncResult* res, gpointer data) {
+    auto* self = static_cast<ControlApp*>(data);
+    GError* err = nullptr;
+    GFile* folder = gtk_file_dialog_select_folder_finish(GTK_FILE_DIALOG(source), res, &err);
+    if (err) {
+        g_error_free(err);
+        return;
+    }
+    if (folder) {
+        if (gchar* path = g_file_get_path(folder)) {
+            AddSearchFolderPath(self, path);
+            g_free(path);
+        }
+        g_object_unref(folder);
+    }
+}
+#else
+void OnFolderChooserResponse(GtkDialog* dlg, int response, gpointer data) {
+    auto* self = static_cast<ControlApp*>(data);
+    if (response == GTK_RESPONSE_ACCEPT) {
+        if (GFile* folder = gtk_file_chooser_get_file(GTK_FILE_CHOOSER(dlg))) {
+            if (gchar* path = g_file_get_path(folder)) {
+                AddSearchFolderPath(self, path);
+                g_free(path);
+            }
+            g_object_unref(folder);
+        }
+    }
+    gtk_window_destroy(GTK_WINDOW(dlg));
+}
+#endif
+
+void OnCmdButtonClicked(GtkButton*, gpointer data) {
+    auto* c = static_cast<CmdBind*>(data);
+    std::string reply;
+    const bool ok = IpcClientSend(c->cmd, &reply, 400);
+    if (c->ui->statusLabel) {
+        gtk_label_set_text(GTK_LABEL(c->ui->statusLabel),
+                           ok ? "Command sent to mydock" : "mydock is not currently running");
+    }
+}
+
+void OnOpenReleasesClicked(GtkButton*, gpointer) {
+    g_app_info_launch_default_for_uri(kReleasesUrl, nullptr, nullptr);
+}
+
+void OnThemeSelected(GtkDropDown* dd, GParamSpec*, gpointer data) {
+    auto* self = static_cast<ControlApp*>(data);
+    self->cfg.theme = (gtk_drop_down_get_selected(dd) == 1) ? "albumTint" : "matte";
+    self->SaveAndReload();
+}
+
+void OnNotifPreviewSelected(GtkDropDown* w, GParamSpec*, gpointer data) {
+    auto* self = static_cast<ControlApp*>(data);
+    self->cfg.notifPreview = static_cast<int>(gtk_drop_down_get_selected(w));
+    self->SaveAndReload();
+}
+
 void AddSwitchRow(ControlApp* ui, GtkWidget* card, const char* title, const char* desc, bool* field) {
     GtkWidget* sw = gtk_switch_new();
     gtk_switch_set_active(GTK_SWITCH(sw), *field ? TRUE : FALSE);
     auto* bind = new BoolBind{ui, field};
     g_signal_connect_data(
         sw, "state-set",
-        G_CALLBACK(+[](GtkSwitch*, gboolean state, gpointer data) -> gboolean {
-            auto* b = static_cast<BoolBind*>(data);
-            *b->field = (state != FALSE);
-            b->ui->SaveAndReload();
-            return FALSE;
-        }),
+        G_CALLBACK(&OnBoolSwitchStateSet),
         bind,
-        +[](gpointer data, GClosure*) { delete static_cast<BoolBind*>(data); },
+        &DeleteBind<BoolBind>,
         static_cast<GConnectFlags>(0));
     MakeRow(card, title, desc, sw);
 }
@@ -278,13 +413,9 @@ void AddSpinRow(ControlApp* ui,
     auto* bind = new IntBind{ui, field};
     g_signal_connect_data(
         spin, "value-changed",
-        G_CALLBACK(+[](GtkSpinButton* s, gpointer data) {
-            auto* b = static_cast<IntBind*>(data);
-            *b->field = gtk_spin_button_get_value_as_int(s);
-            b->ui->SaveAndReload();
-        }),
+        G_CALLBACK(&OnSpinValueChanged),
         bind,
-        +[](gpointer data, GClosure*) { delete static_cast<IntBind*>(data); },
+        &DeleteBind<IntBind>,
         static_cast<GConnectFlags>(0));
     MakeRow(card, title, desc, spin);
 }
@@ -296,13 +427,9 @@ void AddEntryRow(ControlApp* ui, GtkWidget* card, const char* title, const char*
     auto* bind = new StrBind{ui, field};
     g_signal_connect_data(
         entry, "changed",
-        G_CALLBACK(+[](GtkEditable* ed, gpointer data) {
-            auto* b = static_cast<StrBind*>(data);
-            *b->field = gtk_editable_get_text(ed);
-            b->ui->SaveAndReload();
-        }),
+        G_CALLBACK(&OnEntryChanged),
         bind,
-        +[](gpointer data, GClosure*) { delete static_cast<StrBind*>(data); },
+        &DeleteBind<StrBind>,
         static_cast<GConnectFlags>(0));
     MakeRow(card, title, desc, entry);
 }
@@ -329,25 +456,12 @@ void AddTextListCard(ControlApp* ui,
 
     GtkWidget* saveBtn = gtk_button_new_with_label("Apply");
     gtk_widget_set_halign(saveBtn, GTK_ALIGN_END);
-    struct TextSaveBind {
-        ControlApp* ui;
-        std::vector<std::string>* field;
-        GtkTextBuffer* buf;
-    };
     auto* bind = new TextSaveBind{ui, field, buf};
     g_signal_connect_data(
         saveBtn, "clicked",
-        G_CALLBACK(+[](GtkButton*, gpointer data) {
-            auto* b = static_cast<TextSaveBind*>(data);
-            GtkTextIter start, end;
-            gtk_text_buffer_get_bounds(b->buf, &start, &end);
-            gchar* txt = gtk_text_buffer_get_text(b->buf, &start, &end, FALSE);
-            *b->field = SplitLines(txt ? txt : "");
-            g_free(txt);
-            b->ui->SaveAndReload("List updated");
-        }),
+        G_CALLBACK(&OnTextListApplyClicked),
         bind,
-        +[](gpointer data, GClosure*) { delete static_cast<TextSaveBind*>(data); },
+        &DeleteBind<TextSaveBind>,
         static_cast<GConnectFlags>(0));
 
     gtk_box_append(GTK_BOX(card), tv);
@@ -377,15 +491,8 @@ void RebuildSlidesList(ControlApp* ui) {
         auto* upBind = new SlideAction{ui, i, -1};
         g_signal_connect_data(
             up, "clicked",
-            G_CALLBACK(+[](GtkButton*, gpointer data) {
-                auto* a = static_cast<SlideAction*>(data);
-                if (a->index > 0 && a->index < a->ui->cfg.slides.size()) {
-                    std::swap(a->ui->cfg.slides[a->index], a->ui->cfg.slides[a->index - 1]);
-                    a->ui->SaveAndReload();
-                    RebuildSlidesList(a->ui);
-                }
-            }),
-            upBind, +[](gpointer d, GClosure*) { delete static_cast<SlideAction*>(d); },
+            G_CALLBACK(&OnSlideMoveClicked),
+            upBind, &DeleteBind<SlideAction>,
             static_cast<GConnectFlags>(0));
         gtk_box_append(GTK_BOX(row), up);
 
@@ -394,15 +501,8 @@ void RebuildSlidesList(ControlApp* ui) {
         auto* downBind = new SlideAction{ui, i, 1};
         g_signal_connect_data(
             down, "clicked",
-            G_CALLBACK(+[](GtkButton*, gpointer data) {
-                auto* a = static_cast<SlideAction*>(data);
-                if (a->index + 1 < a->ui->cfg.slides.size()) {
-                    std::swap(a->ui->cfg.slides[a->index], a->ui->cfg.slides[a->index + 1]);
-                    a->ui->SaveAndReload();
-                    RebuildSlidesList(a->ui);
-                }
-            }),
-            downBind, +[](gpointer d, GClosure*) { delete static_cast<SlideAction*>(d); },
+            G_CALLBACK(&OnSlideMoveClicked),
+            downBind, &DeleteBind<SlideAction>,
             static_cast<GConnectFlags>(0));
         gtk_box_append(GTK_BOX(row), down);
 
@@ -411,15 +511,8 @@ void RebuildSlidesList(ControlApp* ui) {
         auto* tBind = new SlideAction{ui, i, 0};
         g_signal_connect_data(
             sw, "state-set",
-            G_CALLBACK(+[](GtkSwitch*, gboolean state, gpointer data) -> gboolean {
-                auto* a = static_cast<SlideAction*>(data);
-                if (a->index < a->ui->cfg.slides.size()) {
-                    a->ui->cfg.slides[a->index].enabled = (state != FALSE);
-                    a->ui->SaveAndReload();
-                }
-                return FALSE;
-            }),
-            tBind, +[](gpointer d, GClosure*) { delete static_cast<SlideAction*>(d); },
+            G_CALLBACK(&OnSlideToggleStateSet),
+            tBind, &DeleteBind<SlideAction>,
             static_cast<GConnectFlags>(0));
         gtk_box_append(GTK_BOX(row), sw);
 
@@ -448,15 +541,8 @@ void RebuildFoldersList(ControlApp* ui) {
         auto* b = new FolderRemove{ui, i};
         g_signal_connect_data(
             rm, "clicked",
-            G_CALLBACK(+[](GtkButton*, gpointer data) {
-                auto* r = static_cast<FolderRemove*>(data);
-                if (r->index < r->ui->cfg.searchFolders.size()) {
-                    r->ui->cfg.searchFolders.erase(r->ui->cfg.searchFolders.begin() + static_cast<long>(r->index));
-                    r->ui->SaveAndReload();
-                    RebuildFoldersList(r->ui);
-                }
-            }),
-            b, +[](gpointer d, GClosure*) { delete static_cast<FolderRemove*>(d); },
+            G_CALLBACK(&OnFolderRemoveClicked),
+            b, &DeleteBind<FolderRemove>,
             static_cast<GConnectFlags>(0));
         gtk_box_append(GTK_BOX(row), rm);
         gtk_box_append(GTK_BOX(ui->folderListBox), row);
@@ -480,22 +566,7 @@ void OnAddFolderClicked(GtkButton*, gpointer userData) {
     gtk_file_dialog_set_title(dialog, "Choose a folder to search");
     gtk_file_dialog_select_folder(
         dialog, GTK_WINDOW(ui->window), nullptr,
-        +[](GObject* source, GAsyncResult* res, gpointer data) {
-            auto* self = static_cast<ControlApp*>(data);
-            GError* err = nullptr;
-            GFile* folder = gtk_file_dialog_select_folder_finish(GTK_FILE_DIALOG(source), res, &err);
-            if (err) {
-                g_error_free(err);
-                return;
-            }
-            if (folder) {
-                if (gchar* path = g_file_get_path(folder)) {
-                    AddSearchFolderPath(self, path);
-                    g_free(path);
-                }
-                g_object_unref(folder);
-            }
-        },
+        &OnFolderDialogSelected,
         ui);
     g_object_unref(dialog);
 #else
@@ -508,19 +579,7 @@ void OnAddFolderClicked(GtkButton*, gpointer userData) {
         nullptr);
     g_signal_connect(
         dialog, "response",
-        G_CALLBACK(+[](GtkDialog* dlg, int response, gpointer data) {
-            auto* self = static_cast<ControlApp*>(data);
-            if (response == GTK_RESPONSE_ACCEPT) {
-                if (GFile* folder = gtk_file_chooser_get_file(GTK_FILE_CHOOSER(dlg))) {
-                    if (gchar* path = g_file_get_path(folder)) {
-                        AddSearchFolderPath(self, path);
-                        g_free(path);
-                    }
-                    g_object_unref(folder);
-                }
-            }
-            gtk_window_destroy(GTK_WINDOW(dlg));
-        }),
+        G_CALLBACK(&OnFolderChooserResponse),
         ui);
     gtk_window_present(GTK_WINDOW(dialog));
 #endif
@@ -548,20 +607,11 @@ GtkWidget* BuildHomePage(ControlApp* ui) {
     auto makeCmdBtn = [&](const char* label, const char* cmd, bool primary) {
         GtkWidget* btn = gtk_button_new_with_label(label);
         if (primary) gtk_widget_add_css_class(btn, "primary-btn");
-        struct CmdBind { ControlApp* ui; const char* cmd; };
         auto* b = new CmdBind{ui, cmd};
         g_signal_connect_data(
             btn, "clicked",
-            G_CALLBACK(+[](GtkButton*, gpointer data) {
-                auto* c = static_cast<CmdBind*>(data);
-                std::string reply;
-                const bool ok = IpcClientSend(c->cmd, &reply, 400);
-                if (c->ui->statusLabel) {
-                    gtk_label_set_text(GTK_LABEL(c->ui->statusLabel),
-                                       ok ? "Command sent to mydock" : "mydock is not currently running");
-                }
-            }),
-            b, +[](gpointer d, GClosure*) { delete static_cast<CmdBind*>(d); },
+            G_CALLBACK(&OnCmdButtonClicked),
+            b, &DeleteBind<CmdBind>,
             static_cast<GConnectFlags>(0));
         gtk_box_append(GTK_BOX(btnRow), btn);
     };
@@ -576,9 +626,7 @@ GtkWidget* BuildHomePage(ControlApp* ui) {
     GtkWidget* openRel = gtk_button_new_with_label("Open Releases Page");
     g_signal_connect(
         openRel, "clicked",
-        G_CALLBACK(+[](GtkButton*, gpointer) {
-            g_app_info_launch_default_for_uri(kReleasesUrl, nullptr, nullptr);
-        }),
+        G_CALLBACK(&OnOpenReleasesClicked),
         nullptr);
     MakeRow(updCard, "Releases", kReleasesUrl, openRel);
 
@@ -603,11 +651,7 @@ GtkWidget* BuildGeneralPage(ControlApp* ui) {
     gtk_drop_down_set_selected(GTK_DROP_DOWN(themeDd), ui->cfg.theme == "albumTint" ? 1 : 0);
     g_signal_connect(
         themeDd, "notify::selected",
-        G_CALLBACK(+[](GtkDropDown* dd, GParamSpec*, gpointer data) {
-            auto* self = static_cast<ControlApp*>(data);
-            self->cfg.theme = (gtk_drop_down_get_selected(dd) == 1) ? "albumTint" : "matte";
-            self->SaveAndReload();
-        }),
+        G_CALLBACK(&OnThemeSelected),
         ui);
     MakeRow(appCard, "Theme", "Ambient glow behind the notch adapts to album artwork.", themeDd);
     AddSpinRow(ui, appCard, "Monitor index", "0 = primary display (layer-shell compositors).",
@@ -653,11 +697,7 @@ GtkWidget* BuildNotifPage(ControlApp* ui) {
     gtk_drop_down_set_selected(GTK_DROP_DOWN(dd), static_cast<guint>(std::clamp(ui->cfg.notifPreview, 0, 2)));
     g_signal_connect(
         dd, "notify::selected",
-        G_CALLBACK(+[](GtkDropDown* w, GParamSpec*, gpointer data) {
-            auto* self = static_cast<ControlApp*>(data);
-            self->cfg.notifPreview = static_cast<int>(gtk_drop_down_get_selected(w));
-            self->SaveAndReload();
-        }),
+        G_CALLBACK(&OnNotifPreviewSelected),
         ui);
     MakeRow(card, "Banner preview", "Controls how much text appears on the collapsed pill.", dd);
 

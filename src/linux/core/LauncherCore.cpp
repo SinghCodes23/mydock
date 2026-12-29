@@ -673,12 +673,21 @@ std::string LauncherCore::StripExecFieldCodes(std::string_view exec) {
 
 void LauncherCore::ScanDesktopEntries(const std::vector<std::string>& extraDirs) {
     apps_.clear();
-    std::vector<std::string> dirs = extraDirs;
+    std::vector<std::string> dirs;
+    auto pushUniqueDir = [&](const std::string& d) {
+        if (d.empty()) return;
+        if (std::find(dirs.begin(), dirs.end(), d) == dirs.end()) {
+            dirs.push_back(d);
+        }
+    };
 
+    for (const auto& d : extraDirs) pushUniqueDir(d);
+
+    const char* home = std::getenv("HOME");
     if (const char* xdgDataHome = std::getenv("XDG_DATA_HOME"); xdgDataHome && *xdgDataHome) {
-        dirs.push_back(std::string(xdgDataHome) + "/applications");
-    } else if (const char* home = std::getenv("HOME"); home && *home) {
-        dirs.push_back(std::string(home) + "/.local/share/applications");
+        pushUniqueDir(std::string(xdgDataHome) + "/applications");
+    } else if (home && *home) {
+        pushUniqueDir(std::string(home) + "/.local/share/applications");
     }
 
     std::string dataDirs = "/usr/local/share:/usr/share";
@@ -690,10 +699,16 @@ void LauncherCore::ScanDesktopEntries(const std::vector<std::string>& extraDirs)
         size_t colon = dataDirs.find(':', pos);
         if (colon == std::string::npos) colon = dataDirs.size();
         if (colon > pos) {
-            dirs.push_back(dataDirs.substr(pos, colon - pos) + "/applications");
+            pushUniqueDir(dataDirs.substr(pos, colon - pos) + "/applications");
         }
         pos = colon + 1;
     }
+
+    if (home && *home) {
+        pushUniqueDir(std::string(home) + "/.local/share/flatpak/exports/share/applications");
+    }
+    pushUniqueDir("/var/lib/flatpak/exports/share/applications");
+    pushUniqueDir("/var/lib/snapd/desktop/applications");
 
     std::unordered_set<std::string> seenIds;
     for (const auto& dir : dirs) {

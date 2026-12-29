@@ -27,13 +27,16 @@ public:
     void SetMode(TimerMode m);
     void ConfigureFocus(int workMin, int shortMin, int longMin);
     void SetPresetMinutes(int mins);
+    void StartDurationMs(int64_t ms);
     void AddMinute();
     void ToggleRun();
     void Reset();
     void DismissAlert();
     void InputDigit(int d);
+    void BackspaceDigit();
     void CommitDigitInput();
     void CancelDigitInput();
+    bool IsEditing() const { return editing_; }
     // Advances timers by deltaMs. Returns true if an alert or focus phase transition just triggered.
     bool Tick(int64_t deltaMs);
     TimerSnapshot Snapshot() const;

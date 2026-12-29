@@ -109,23 +109,6 @@ std::string UnescapeJsonString(std::string_view json, size_t& pos) {
     return out;
 }
 
-std::string ExtractFirstNonEmpty(std::string_view json, std::string_view key) {
-    const std::string needle = "\"" + std::string(key) + "\"";
-    size_t pos = 0;
-    while ((pos = json.find(needle, pos)) != std::string_view::npos) {
-        pos += needle.size();
-        while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
-        if (pos >= json.size() || json[pos] != ':') continue;
-        ++pos;
-        while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
-        if (pos < json.size() && json[pos] == '"') {
-            std::string val = UnescapeJsonString(json, pos);
-            if (!val.empty()) return val;
-        }
-    }
-    return {};
-}
-
 std::string DefaultUserAgent() {
     return std::string("mydock/") + kVersion + " (+https://github.com/" + kRepoOwner + "/" + kRepoName + ")";
 }
@@ -300,39 +283,26 @@ void HttpClient::FetchLyricsAsync(std::string artist,
         }
         queue_.push_back(Task{[this, artist = std::move(artist), title = std::move(title), durationSec, cb = std::move(cb)]() mutable {
             const std::vector<std::string> headers = {"Accept: application/json"};
-            const std::string getUrl = BuildLrclibGetUrl(artist, title, durationSec);
+            const std::string cleanTitle = CleanTrackTitle(title);
+            const std::string getUrl = BuildLrclibGetUrl(artist, cleanTitle, durationSec);
             HttpResponse res = PerformGet(getUrl, 8, headers);
             if (stop_.load()) return;
 
-            if (res.ok) {
-                std::string synced = ExtractFirstNonEmpty(res.body, "syncedLyrics");
-                if (!synced.empty()) {
-                    if (cb) cb(std::move(synced), true, true);
-                    return;
-                }
-                std::string plain = ExtractFirstNonEmpty(res.body, "plainLyrics");
-                if (!plain.empty()) {
-                    if (cb) cb(std::move(plain), false, true);
-                    return;
-                }
+            std::string lyrics;
+            bool synced = false;
+            if (res.ok && PickBestLrclibResult(res.body, durationSec, lyrics, synced)) {
+                if (cb) cb(std::move(lyrics), synced, true);
+                return;
             }
 
-            const std::string query = artist.empty() ? title : (artist + " " + title);
+            const std::string query = artist.empty() ? cleanTitle : (artist + " " + cleanTitle);
             const std::string searchUrl = BuildLrclibSearchUrl(query);
             res = PerformGet(searchUrl, 8, headers);
             if (stop_.load()) return;
 
-            if (res.ok) {
-                std::string synced = ExtractFirstNonEmpty(res.body, "syncedLyrics");
-                if (!synced.empty()) {
-                    if (cb) cb(std::move(synced), true, true);
-                    return;
-                }
-                std::string plain = ExtractFirstNonEmpty(res.body, "plainLyrics");
-                if (!plain.empty()) {
-                    if (cb) cb(std::move(plain), false, true);
-                    return;
-                }
+            if (res.ok && PickBestLrclibResult(res.body, durationSec, lyrics, synced)) {
+                if (cb) cb(std::move(lyrics), synced, true);
+                return;
             }
             if (cb) cb({}, false, false);
         }});

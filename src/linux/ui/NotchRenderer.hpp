@@ -143,8 +143,7 @@ struct NotchViewState {
     // Timer / Focus
     TimerSnapshot timer{};
     TimerMode timerMode = TimerMode::Timer;
-    bool digitInputActive = false;
-    std::string digitInputBuf;
+    bool timerEditing = false;
 
     // Shelf & Clipboard
     std::vector<ShelfItem> shelfItems;

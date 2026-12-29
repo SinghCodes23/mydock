@@ -5,8 +5,10 @@
 
 #include <gio/gio.h>
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -74,11 +76,17 @@ private:
 
     struct IncomingNotif {
         NotifDbus* self = nullptr;
+        std::shared_ptr<std::atomic<bool>> alive;
         std::string appName;
         std::string appIcon;
         std::string summary;
         std::string body;
         int urgency = 1;
+    };
+
+    struct MonitorCtx {
+        NotifDbus* self = nullptr;
+        std::shared_ptr<std::atomic<bool>> alive;
     };
 
     void StartMonitor();
@@ -97,6 +105,7 @@ private:
     static void OnMonitorConnectDone(GObject* source, GAsyncResult* res, gpointer userData);
     static void OnBecomeMonitorDone(GObject* source, GAsyncResult* res, gpointer userData);
 
+    std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(false);
     GDBusConnection* monConn_ = nullptr;
     GCancellable* cancellable_ = nullptr;
     guint filterId_ = 0;
