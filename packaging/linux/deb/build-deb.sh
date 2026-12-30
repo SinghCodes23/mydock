@@ -66,8 +66,16 @@ for rel in "${EXPECTED_PATHS[@]}"; do
   fi
 done
 
-[[ -f "${PKG_ROOT}/usr/bin/mydock" ]] && chmod 755 "${PKG_ROOT}/usr/bin/mydock"
-[[ -f "${PKG_ROOT}/usr/bin/mydock-control" ]] && chmod 755 "${PKG_ROOT}/usr/bin/mydock-control"
+find "${PKG_ROOT}/usr" -type d -exec chmod 755 {} +
+if [[ -d "${PKG_ROOT}/usr/share" ]]; then
+  find "${PKG_ROOT}/usr/share" -type f -exec chmod 644 {} +
+fi
+if [[ -f "${PKG_ROOT}/usr/bin/mydock" ]]; then
+  chmod 755 "${PKG_ROOT}/usr/bin/mydock"
+fi
+if [[ -f "${PKG_ROOT}/usr/bin/mydock-control" ]]; then
+  chmod 755 "${PKG_ROOT}/usr/bin/mydock-control"
+fi
 
 INSTALLED_SIZE="$(du -sk "${PKG_ROOT}/usr" | awk '{print $1}')"
 

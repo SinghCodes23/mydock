@@ -313,11 +313,13 @@ void TestTimerEngine() {
     t.DismissAlert();
     CHECK(!t.Snapshot().alertActive);
     CHECK(!t.HasActiveIndicator());
+    CHECK(!t.IsFocusQuiet());
 
     // Stopwatch mode
     t.SetMode(TimerMode::Stopwatch);
     t.ToggleRun();
     CHECK(!t.Tick(65400LL));
+    CHECK(!t.IsFocusQuiet());
     snap = t.Snapshot();
     CHECK(snap.displayMs == 65400LL);
     CHECK(snap.formatted == "01:05.4");
@@ -329,22 +331,28 @@ void TestTimerEngine() {
     t.SetMode(TimerMode::Focus);
     CHECK(t.Snapshot().focusPhase == FocusPhase::Work);
     CHECK(t.Snapshot().focusRound == 1);
+    CHECK(!t.IsFocusQuiet());
     t.ToggleRun();
+    CHECK(t.IsFocusQuiet());
     for (int round = 1; round <= 3; ++round) {
         CHECK(t.Tick(2 * 60000LL));
         CHECK(t.Snapshot().focusPhase == FocusPhase::ShortBreak);
         CHECK(t.Snapshot().focusRound == round);
+        CHECK(!t.IsFocusQuiet());
         CHECK(t.Tick(1 * 60000LL));
         CHECK(t.Snapshot().focusPhase == FocusPhase::Work);
         CHECK(t.Snapshot().focusRound == round + 1);
+        CHECK(t.IsFocusQuiet());
     }
     // Round 4 work -> Long break -> Session complete
     CHECK(t.Tick(2 * 60000LL));
     CHECK(t.Snapshot().focusPhase == FocusPhase::LongBreak);
     CHECK(t.Snapshot().focusRound == 4);
+    CHECK(!t.IsFocusQuiet());
     CHECK(t.Tick(3 * 60000LL));
     snap = t.Snapshot();
     CHECK(!snap.running);
+    CHECK(!t.IsFocusQuiet());
     CHECK(snap.focusPhase == FocusPhase::Work && snap.focusRound == 1);
     CHECK(snap.statusLabel == "Session complete");
 
@@ -581,6 +589,64 @@ void TestLauncherCore() {
     CHECK(!defaults.empty() && defaults[0].title == "MyDock Test Editor");
     CHECK(defaults.size() >= 5);  // pinned/recent + 4 power items
     CHECK(launcher.Search("a", {}, {}, 3).size() <= 3);
+
+    // File indexing and search
+    TempDirGuard ftmp("files");
+    WriteTextFile(ftmp.path / "quarterly_report.pdf", "pdf");
+    WriteTextFile(ftmp.path / "quarterly_report.tmp", "tmp");
+    WriteTextFile(ftmp.path / "node_modules" / "quarterly_report.js", "skip");
+    WriteTextFile(ftmp.path / ".hidden_report.txt", "skip");
+    WriteTextFile(ftmp.path / "deep" / "a" / "b" / "nested_note.md", "md");
+    WriteTextFile(ftmp.path / "vanishing_doc.txt", "gone");
+
+    launcher.ScanFiles({ftmp.path.string()}, 100, 1);
+    CHECK(launcher.IndexedFileCount() == 5);  // pdf, tmp, vanishing_doc, deep, deep/a (nested_note deeper than maxDepth=1)
+
+    auto reportHits = launcher.Search("quarterly_report");
+    CHECK(reportHits.size() >= 2);
+    CHECK(reportHits[0].kind == LKind::File && reportHits[0].title == "quarterly_report.pdf");
+    CHECK(reportHits[1].kind == LKind::File && reportHits[1].title == "quarterly_report.tmp");
+    CHECK(std::none_of(reportHits.begin(), reportHits.end(),
+                       [](const LItem& it) { return it.title == "quarterly_report.js"; }));
+    CHECK(std::none_of(launcher.Search("hidden_report").begin(),
+                       launcher.Search("hidden_report").end(),
+                       [](const LItem& it) { return it.title == ".hidden_report.txt"; }));
+
+    // Deleted file is dropped from Search results without rescanning.
+    std::error_code rmEc;
+    fs::remove(ftmp.path / "vanishing_doc.txt", rmEc);
+    auto goneHits = launcher.Search("vanishing_doc");
+    CHECK(std::none_of(goneHits.begin(), goneHits.end(),
+                       [](const LItem& it) { return it.kind == LKind::File; }));
+
+    // Full depth finds nested_note.md.
+    launcher.ScanFiles({ftmp.path.string()}, 100, 6);
+    auto nestedHits = launcher.Search("nested_note");
+    CHECK(!nestedHits.empty() && nestedHits[0].kind == LKind::File &&
+          nestedHits[0].title == "nested_note.md");
+
+    // Duplicate root with trailing slash is deduplicated.
+    const size_t uniqueCount = launcher.IndexedFileCount();
+    launcher.ScanFiles({ftmp.path.string(), ftmp.path.string() + "/"}, 100, 6);
+    CHECK(launcher.IndexedFileCount() == uniqueCount);
+
+    // Word-boundary match ("quarterly_report.pdf") outranks mid-word match ("misreported.pdf").
+    WriteTextFile(ftmp.path / "misreported.pdf", "pdf");
+    launcher.ScanFiles({ftmp.path.string()}, 100, 6);
+    auto sepHits = launcher.Search("report");
+    CHECK(sepHits.size() >= 2 && sepHits[0].kind == LKind::File &&
+          sepHits[0].title == "quarterly_report.pdf");
+
+    // Pre-cancelled scan preserves previous index.
+    const size_t beforeCancel = launcher.IndexedFileCount();
+    std::atomic<bool> cancelFlag{true};
+    launcher.ScanFiles({ftmp.path.string()}, 100, 6, &cancelFlag);
+    CHECK(launcher.IndexedFileCount() == beforeCancel);
+
+    // DefaultSearchFolders returns only existing directories.
+    for (const auto& dir : LauncherCore::DefaultSearchFolders()) {
+        CHECK(fs::is_directory(dir));
+    }
 }
 
 void TestLyricsParser() {
@@ -604,6 +670,14 @@ void TestLyricsParser() {
     CHECK(ActiveLyricIndex(lines, 25000) == 2);
     CHECK(ActiveLyricIndex(lines, 999999) == 3);
     CHECK(ActiveLyricIndex({}, 1000) == -1);
+
+    // Overflowing / malformed timestamps are rejected without UB.
+    const auto badTs = ParseLrc(
+        "[999999999999999999999:00]bad\n"
+        "[00:99999999999999999999]bad\n"
+        "[01:02.]bad\n"
+        "[00:05.00]ok\n");
+    CHECK(badTs.size() == 1 && badTs[0].timeMs == 5000 && badTs[0].text == "ok");
 
     CHECK(UrlEncode("hello world&a=b") == "hello%20world%26a%3Db");
     CHECK(BuildLrclibGetUrl("Daft Punk", "One More Time", 320) ==

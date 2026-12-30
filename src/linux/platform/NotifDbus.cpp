@@ -244,6 +244,7 @@ GDBusMessage* NotifDbus::OnMonitorFilter(GDBusConnection* /*conn*/,
     auto* inc = new IncomingNotif();
     inc->self = ctx->self;
     inc->alive = ctx->alive;
+    inc->replacesId = replacesId;
     inc->appName = appName ? appName : "";
     inc->appIcon = appIcon ? appIcon : "";
     inc->summary = summary ? StripMarkupLite(summary) : "";
@@ -256,7 +257,7 @@ GDBusMessage* NotifDbus::OnMonitorFilter(GDBusConnection* /*conn*/,
 gboolean NotifDbus::DispatchIncomingIdle(gpointer userData) {
     auto* inc = static_cast<IncomingNotif*>(userData);
     if (inc->alive && inc->alive->load() && inc->self && inc->self->started_) {
-        inc->self->IngestNotification(inc->appName, inc->appIcon, inc->summary, inc->body, inc->urgency);
+        inc->self->IngestNotification(inc->appName, inc->appIcon, inc->summary, inc->body, inc->urgency, inc->replacesId);
     }
     delete inc;
     return G_SOURCE_REMOVE;
@@ -266,9 +267,11 @@ void NotifDbus::IngestNotification(const std::string& appName,
                                    const std::string& appIcon,
                                    const std::string& summary,
                                    const std::string& body,
-                                   int urgency) {
+                                   int urgency,
+                                   uint32_t replacesId) {
     NotifItem item;
     item.id = nextId_++;
+    item.sourceReplacesId = replacesId;
     item.appName = appName.empty() ? "App" : appName;
     item.appIcon = appIcon;
     item.summary = summary;
@@ -287,6 +290,15 @@ void NotifDbus::IngestNotification(const std::string& appName,
 
     if (item.muted) {
         return;
+    }
+
+    if (replacesId > 0) {
+        auto existing = std::find_if(items_.begin(), items_.end(), [&](const NotifItem& n) {
+            return n.sourceReplacesId == replacesId && ToLowerAscii(n.appName) == key;
+        });
+        if (existing != items_.end()) {
+            items_.erase(existing);
+        }
     }
 
     items_.insert(items_.begin(), item);
@@ -383,7 +395,9 @@ const NotifItem* NotifDbus::ActiveBanner(int64_t nowMonoUs) const {
 }
 
 void NotifDbus::DismissBanner() {
-    if (!items_.empty()) {
+    if (const NotifItem* active = ActiveBanner(g_get_monotonic_time())) {
+        bannerDismissedId_ = active->id;
+    } else if (!items_.empty()) {
         bannerDismissedId_ = items_.front().id;
     }
     if (onChanged_) onChanged_();

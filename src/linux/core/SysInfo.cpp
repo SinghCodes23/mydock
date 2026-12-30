@@ -41,19 +41,17 @@ bool WriteSmallFile(const fs::path& path, const std::string& content) {
     return out.good();
 }
 
-bool RunCommandCapture(const std::vector<std::string>& args, std::string& out, bool detach = false) {
+bool RunCommandCapture(const std::vector<std::string>& args, std::string& out) {
     out.clear();
     if (args.empty()) return false;
 
     int pipefd[2]{-1, -1};
-    if (!detach && ::pipe(pipefd) != 0) return false;
+    if (::pipe(pipefd) != 0) return false;
 
     const pid_t pid = ::fork();
     if (pid < 0) {
-        if (!detach) {
-            ::close(pipefd[0]);
-            ::close(pipefd[1]);
-        }
+        ::close(pipefd[0]);
+        ::close(pipefd[1]);
         return false;
     }
 
@@ -61,14 +59,11 @@ bool RunCommandCapture(const std::vector<std::string>& args, std::string& out, b
         const int devnull = ::open("/dev/null", O_WRONLY);
         if (devnull >= 0) {
             (void)::dup2(devnull, STDERR_FILENO);
-            if (detach) (void)::dup2(devnull, STDOUT_FILENO);
             ::close(devnull);
         }
-        if (!detach) {
-            ::close(pipefd[0]);
-            (void)::dup2(pipefd[1], STDOUT_FILENO);
-            ::close(pipefd[1]);
-        }
+        ::close(pipefd[0]);
+        (void)::dup2(pipefd[1], STDOUT_FILENO);
+        ::close(pipefd[1]);
         std::vector<char*> argv;
         argv.reserve(args.size() + 1);
         for (const auto& a : args) {
@@ -77,12 +72,6 @@ bool RunCommandCapture(const std::vector<std::string>& args, std::string& out, b
         argv.push_back(nullptr);
         ::execvp(argv[0], argv.data());
         ::_exit(127);
-    }
-
-    if (detach) {
-        int status = 0;
-        (void)::waitpid(pid, &status, 0);
-        return WIFEXITED(status) && WEXITSTATUS(status) == 0;
     }
 
     ::close(pipefd[1]);

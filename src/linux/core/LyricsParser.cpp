@@ -15,6 +15,7 @@ bool ParseTimestamp(std::string_view tag, int64_t& outMs) {
     if (i >= tag.size() || !std::isdigit(static_cast<unsigned char>(tag[i]))) return false;
     int64_t mins = 0;
     while (i < tag.size() && std::isdigit(static_cast<unsigned char>(tag[i]))) {
+        if (mins > 100000) return false;
         mins = mins * 10 + (tag[i] - '0');
         ++i;
     }
@@ -23,6 +24,7 @@ bool ParseTimestamp(std::string_view tag, int64_t& outMs) {
     if (i >= tag.size() || !std::isdigit(static_cast<unsigned char>(tag[i]))) return false;
     int64_t secs = 0;
     while (i < tag.size() && std::isdigit(static_cast<unsigned char>(tag[i]))) {
+        if (secs > 100000) return false;
         secs = secs * 10 + (tag[i] - '0');
         ++i;
     }

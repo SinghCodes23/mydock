@@ -7,6 +7,9 @@
 
 #include <cctype>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <unistd.h>
 
 namespace mydock::linux_app {
 
@@ -310,6 +313,62 @@ void HttpClient::FetchLyricsAsync(std::string artist,
     cv_.notify_one();
 }
 
+void HttpClient::DownloadToFileAsync(std::string url,
+                                     std::string destPath,
+                                     std::function<void(bool ok)> cb,
+                                     int timeoutSec) {
+    if (stop_.load() || destPath.empty() ||
+        (url.rfind("https://", 0) != 0 && url.rfind("http://", 0) != 0)) {
+        if (cb && !stop_.load()) cb(false);
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (queue_.size() > 8) {
+            queue_.pop_front();
+        }
+        queue_.push_back(Task{[this,
+                               url = std::move(url),
+                               destPath = std::move(destPath),
+                               timeoutSec,
+                               cb = std::move(cb)]() mutable {
+            HttpResponse res = PerformGet(url, timeoutSec, {});
+            if (stop_.load()) return;
+            bool ok = false;
+            if (res.ok && !res.body.empty()) {
+                namespace fs = std::filesystem;
+                std::error_code ec;
+                const fs::path dest(destPath);
+                if (dest.has_parent_path()) {
+                    fs::create_directories(dest.parent_path(), ec);
+                }
+                const fs::path tmpPath = destPath + ".tmp." + std::to_string(::getpid());
+                {
+                    std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+                    if (out) {
+                        out.write(res.body.data(), static_cast<std::streamsize>(res.body.size()));
+                        out.flush();
+                        ok = out.good();
+                    }
+                }
+                if (ok) {
+                    fs::rename(tmpPath, dest, ec);
+                    if (ec) {
+                        ok = false;
+                        fs::remove(tmpPath, ec);
+                    }
+                } else {
+                    fs::remove(tmpPath, ec);
+                }
+            }
+            if (!stop_.load() && cb) {
+                cb(ok);
+            }
+        }});
+    }
+    cv_.notify_one();
+}
+
 void HttpClient::CheckLatestReleaseAsync(std::function<void(ReleaseInfo)> cb) {
     const std::string url = std::string("https://api.github.com/repos/") + kRepoOwner + "/" +
                             kRepoName + "/releases/latest";
@@ -323,7 +382,8 @@ void HttpClient::CheckLatestReleaseAsync(std::function<void(ReleaseInfo)> cb) {
                  }
                  info.tagName = ExtractJsonString(res.body, "tag_name");
                  info.htmlUrl = ExtractJsonString(res.body, "html_url");
-                 if (info.htmlUrl.empty()) {
+                 if (info.htmlUrl.rfind("https://", 0) != 0 ||
+                     info.htmlUrl.find("/releases/") == std::string::npos) {
                      info.htmlUrl = kReleasesUrl;
                  }
                  info.ok = !info.tagName.empty();

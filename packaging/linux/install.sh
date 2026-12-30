@@ -114,10 +114,17 @@ detect_method() {
         return 0
     fi
     if [ -r /etc/os-release ]; then
-        # shellcheck disable=SC1091
-        . /etc/os-release
-        distro_id="${ID:-}"
-        distro_like="${ID_LIKE:-}"
+        # Read in a subshell so /etc/os-release fields like VERSION cannot clobber script variables.
+        distro_id=$(
+            # shellcheck disable=SC1091
+            . /etc/os-release
+            printf '%s' "${ID:-}"
+        )
+        distro_like=$(
+            # shellcheck disable=SC1091
+            . /etc/os-release
+            printf '%s' "${ID_LIKE:-}"
+        )
     else
         distro_id=""
         distro_like=""

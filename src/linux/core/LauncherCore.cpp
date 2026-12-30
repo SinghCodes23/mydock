@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <unordered_set>
@@ -492,6 +493,49 @@ std::string HostLabel(std::string_view url) {
     return std::string(url.substr(a, (b == std::string_view::npos) ? std::string_view::npos : (b - a)));
 }
 
+bool SkipFileDirName(std::string_view lower) {
+    static constexpr std::string_view kSkip[] = {
+        "node_modules", ".git", ".svn", ".hg", "__pycache__",
+        ".cache", ".gradle", ".local", ".venv", "venv", "target", "build",
+    };
+    for (std::string_view s : kSkip) {
+        if (lower == s) return true;
+    }
+    return false;
+}
+
+int FileExtBonus(std::string_view lowerName) {
+    const size_t dot = lowerName.rfind('.');
+    if (dot == std::string_view::npos) return 0;
+    const std::string_view ext = lowerName.substr(dot + 1);
+    for (std::string_view d : {"pdf", "docx", "doc", "pptx", "xlsx", "txt", "md", "epub",
+                               "png", "jpg", "jpeg", "mp4", "mkv", "mp3", "zip", "csv"}) {
+        if (ext == d) return 60;
+    }
+    for (std::string_view d : {"tmp", "log", "dat", "cache", "pyc", "obj", "o", "so", "a", "bak"}) {
+        if (ext == d) return -120;
+    }
+    return 0;
+}
+
+int FileNameScore(std::string_view lowerName, std::string_view q) {
+    if (lowerName == q) return 1000;
+    if (lowerName.starts_with(q)) {
+        return 900 - static_cast<int>(std::min<size_t>(lowerName.size() - q.size(), 100));
+    }
+    size_t pos = 0;
+    while ((pos = lowerName.find_first_of(" _-.", pos)) != std::string_view::npos) {
+        ++pos;
+        if (lowerName.substr(pos).starts_with(q)) {
+            return 720 - static_cast<int>(std::min<size_t>(pos, 100));
+        }
+    }
+    const size_t sub = lowerName.find(q);
+    return (sub != std::string_view::npos)
+               ? (520 - static_cast<int>(std::min<size_t>(sub, 100)))
+               : 0;
+}
+
 }  // namespace
 
 int FuzzyScore(std::string_view candidate, std::string_view query) {
@@ -729,6 +773,95 @@ void LauncherCore::ScanDesktopEntries(const std::vector<std::string>& extraDirs)
     });
 }
 
+std::vector<std::string> LauncherCore::DefaultSearchFolders() {
+    std::vector<std::string> out;
+    const char* home = std::getenv("HOME");
+    if (!home || !*home) return out;
+    const fs::path base(home);
+    for (const char* sub : {"Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos"}) {
+        std::error_code ec;
+        const fs::path p = base / sub;
+        if (fs::is_directory(p, ec) && !ec) {
+            out.push_back(p.string());
+        }
+    }
+    return out;
+}
+
+void LauncherCore::ScanFiles(const std::vector<std::string>& folders,
+                             size_t maxEntries,
+                             int maxDepth,
+                             const std::atomic<bool>* cancel) {
+    if (maxEntries == 0 || maxDepth < 0) {
+        std::lock_guard<std::mutex> lock(fileMtx_);
+        files_.clear();
+        return;
+    }
+
+    std::vector<std::string> roots = folders.empty() ? DefaultSearchFolders() : folders;
+    std::vector<IndexedFile> collected;
+    std::deque<std::pair<fs::path, int>> queue;
+    std::unordered_set<std::string> seenRoots;
+    for (const auto& r : roots) {
+        if (r.empty()) continue;
+        std::string norm = fs::path(r).lexically_normal().string();
+        while (norm.size() > 1 && norm.back() == '/') norm.pop_back();
+        std::error_code ec;
+        if (!fs::is_directory(norm, ec) || ec) continue;
+        if (seenRoots.insert(norm).second) {
+            queue.emplace_back(fs::path(norm), 0);
+        }
+    }
+
+    while (!queue.empty() && collected.size() < maxEntries) {
+        if (cancel && cancel->load()) return;
+        const auto [dir, depth] = queue.front();
+        queue.pop_front();
+
+        std::error_code ec;
+        fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec);
+        if (ec) continue;
+        const fs::directory_iterator end;
+        for (; it != end && collected.size() < maxEntries; it.increment(ec)) {
+            if (ec) break;
+            if (cancel && cancel->load()) return;
+            const fs::path p = it->path();
+            const std::string name = p.filename().string();
+            if (name.empty() || name[0] == '.') continue;
+
+            std::error_code symEc;
+            if (it->is_symlink(symEc) || symEc) continue;
+
+            std::error_code dirEc;
+            const bool isDir = it->is_directory(dirEc);
+            if (dirEc) continue;
+            const std::string lower = ToLowerAscii(name);
+            if (isDir && SkipFileDirName(lower)) continue;
+
+            IndexedFile rec;
+            rec.name = name;
+            rec.lowerName = lower;
+            rec.path = p.string();
+            rec.parent = p.parent_path().filename().string();
+            rec.isDir = isDir;
+            collected.push_back(std::move(rec));
+
+            if (isDir && depth < maxDepth) {
+                queue.emplace_back(p, depth + 1);
+            }
+        }
+    }
+
+    if (cancel && cancel->load()) return;
+    std::lock_guard<std::mutex> lock(fileMtx_);
+    files_.swap(collected);
+}
+
+size_t LauncherCore::IndexedFileCount() const {
+    std::lock_guard<std::mutex> lock(fileMtx_);
+    return files_.size();
+}
+
 void LauncherCore::SetWebPrefixes(const std::vector<std::string>& custom) {
     for (const auto& entry : custom) {
         const size_t eq = entry.find('=');
@@ -929,6 +1062,74 @@ std::vector<LItem> LauncherCore::Search(std::string_view query,
         out.erase(std::remove_if(out.begin(), out.end(), [](const LItem& item) {
             return item.kind == LKind::App && (item.score - 2000) < 400;
         }), out.end());
+    }
+
+    // Indexed files & folders from user searchFolders (or default XDG user dirs)
+    if (q.size() >= 2) {
+        std::vector<std::string_view> tokens;
+        size_t pos = 0;
+        while (pos < q.size()) {
+            size_t end = q.find(' ', pos);
+            if (end == std::string::npos) end = q.size();
+            if (end > pos) tokens.emplace_back(std::string_view(q).substr(pos, end - pos));
+            pos = end + 1;
+        }
+        if (!tokens.empty()) {
+            struct FileCand {
+                int score = 0;
+                IndexedFile file;
+            };
+            std::vector<FileCand> cands;
+            const size_t keep = maxResults * 2;
+            {
+                std::lock_guard<std::mutex> lock(fileMtx_);
+                for (const auto& f : files_) {
+                    bool allMatch = true;
+                    for (std::string_view tok : tokens) {
+                        if (f.lowerName.find(tok) == std::string::npos) {
+                            allMatch = false;
+                            break;
+                        }
+                    }
+                    if (!allMatch) continue;
+                    int sc = (tokens.size() == 1)
+                                 ? FileNameScore(f.lowerName, q)
+                                 : (480 + FileNameScore(f.lowerName, tokens[0]) / 10);
+                    if (sc <= 0) continue;
+                    sc += FileExtBonus(f.lowerName) - (f.isDir ? 25 : 0);
+                    if (sc <= 0) continue;
+                    if (cands.size() < keep) {
+                        cands.push_back({sc, f});
+                        if (cands.size() == keep) {
+                            std::sort(cands.begin(), cands.end(),
+                                      [](const FileCand& a, const FileCand& b) { return a.score > b.score; });
+                        }
+                    } else if (sc > cands.back().score) {
+                        cands.back() = {sc, f};
+                        std::sort(cands.begin(), cands.end(),
+                                  [](const FileCand& a, const FileCand& b) { return a.score > b.score; });
+                    }
+                }
+            }
+            if (cands.size() < keep) {
+                std::sort(cands.begin(), cands.end(),
+                          [](const FileCand& a, const FileCand& b) { return a.score > b.score; });
+            }
+            size_t addedFiles = 0;
+            for (const auto& c : cands) {
+                std::error_code ec;
+                if (!fs::exists(c.file.path, ec) || ec) continue;
+                LItem item;
+                item.kind = LKind::File;
+                item.title = c.file.name;
+                item.sub = c.file.parent;
+                item.target = c.file.path;
+                item.tag = c.file.isDir ? "Folder" : "File";
+                item.score = 1000 + c.score;
+                out.push_back(std::move(item));
+                if (++addedFiles >= maxResults) break;
+            }
+        }
     }
 
     // Web search fallback when slots remain.

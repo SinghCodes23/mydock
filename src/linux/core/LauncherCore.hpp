@@ -1,6 +1,8 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -57,6 +59,12 @@ public:
     LauncherCore();
 
     void ScanDesktopEntries(const std::vector<std::string>& extraDirs = {});
+    void ScanFiles(const std::vector<std::string>& folders,
+                   size_t maxEntries = 25000,
+                   int maxDepth = 6,
+                   const std::atomic<bool>* cancel = nullptr);
+    size_t IndexedFileCount() const;
+    static std::vector<std::string> DefaultSearchFolders();
     void SetWebPrefixes(const std::vector<std::string>& custom);
     std::vector<LItem> Search(std::string_view query,
                               const std::vector<std::string>& recent = {},
@@ -73,8 +81,18 @@ private:
         std::string url;
     };
 
+    struct IndexedFile {
+        std::string name;
+        std::string lowerName;
+        std::string path;
+        std::string parent;
+        bool isDir = false;
+    };
+
     std::vector<DesktopApp> apps_;
     std::vector<WebPrefix> webPrefixes_;
+    mutable std::mutex fileMtx_;
+    std::vector<IndexedFile> files_;
 };
 
 }  // namespace mydock::linux_app

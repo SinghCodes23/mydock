@@ -52,6 +52,13 @@ public:
                           int durationSec,
                           std::function<void(std::string lrc, bool synced, bool ok)> cb);
 
+    // Downloads an HTTP/HTTPS URL (bounded size, HTTP 2xx only) atomically to destPath.
+    // Callback receives true on success.
+    void DownloadToFileAsync(std::string url,
+                             std::string destPath,
+                             std::function<void(bool ok)> cb,
+                             int timeoutSec = 8);
+
     // Checks GitHub latest release API for repo owner/name in core/Version.hpp.
     void CheckLatestReleaseAsync(std::function<void(ReleaseInfo)> cb);
 

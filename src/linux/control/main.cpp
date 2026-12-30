@@ -371,6 +371,14 @@ void OnCmdButtonClicked(GtkButton*, gpointer data) {
     }
 }
 
+void OnWindowDestroy(GtkWidget*, gpointer userData) {
+    auto* ui = static_cast<ControlApp*>(userData);
+    ui->window = nullptr;
+    ui->statusLabel = nullptr;
+    ui->slideListBox = nullptr;
+    ui->folderListBox = nullptr;
+}
+
 void OnOpenReleasesClicked(GtkButton*, gpointer) {
     g_app_info_launch_default_for_uri(kReleasesUrl, nullptr, nullptr);
 }
@@ -747,7 +755,8 @@ GtkWidget* BuildHotkeysPage(ControlApp* ui) {
     GtkWidget* page = MakePageBox(
         "Hotkeys",
         "On Wayland, bind global shortcuts in your desktop settings to: "
-        "mydock --launcher, mydock --clipboard, or mydock --toggle.");
+        "mydock --launcher, mydock --clipboard, mydock --toggle, "
+        "mydock --lyrics, mydock --mic-mute, or mydock --dnd.");
     GtkWidget* card = MakeCard(page, "SHORTCUTS");
     AddEntryRow(ui, card, "Launcher", "Default: Alt+Space", &ui->cfg.launcherHotkey);
     AddEntryRow(ui, card, "Clipboard", "Default: Ctrl+Alt+V", &ui->cfg.clipboardHotkey);
@@ -759,10 +768,15 @@ GtkWidget* BuildHotkeysPage(ControlApp* ui) {
 
 void OnActivate(GtkApplication* app, gpointer userData) {
     auto* ui = static_cast<ControlApp*>(userData);
+    if (ui->window) {
+        gtk_window_present(GTK_WINDOW(ui->window));
+        return;
+    }
     ui->cfg.Load();
     ApplyControlCss();
 
     ui->window = gtk_application_window_new(app);
+    g_signal_connect(ui->window, "destroy", G_CALLBACK(&OnWindowDestroy), ui);
     gtk_window_set_title(GTK_WINDOW(ui->window), "mydock Settings");
     gtk_window_set_default_size(GTK_WINDOW(ui->window), 820, 580);
     gtk_widget_add_css_class(ui->window, "mydock-control");

@@ -44,6 +44,11 @@ struct MediaState {
     int64_t InterpolatedPositionMs(int64_t nowMonoUs) const;
 };
 
+struct MediaSource {
+    std::string busName;
+    std::string label;
+};
+
 class MediaMpris {
 public:
     using ChangeCallback = std::function<void(const MediaState&)>;
@@ -58,6 +63,9 @@ public:
     void Stop();
 
     const MediaState& State() const { return state_; }
+    std::vector<MediaSource> Sources() const;
+    void SelectPlayer(const std::string& busName);
+    void NextPlayer();
 
     void Refresh();
     void PollPosition();
@@ -101,8 +109,10 @@ private:
                          gpointer userData);
 
     void FetchPlayerProps(const std::string& busName);
+    void FetchPlayerIdentity(const std::string& busName);
     void FetchNameOwner(const std::string& busName);
     std::string ResolveBusName(const char* sender) const;
+    std::string LabelForPlayer(const std::string& busName) const;
     void ApplyPropertiesDict(GVariant* dict, bool isFullSnapshot);
     void ApplyMetadata(GVariant* metaDict);
     void CallPlayerMethod(const char* method, GVariant* params = nullptr);
@@ -117,6 +127,8 @@ private:
     guint subSeeked_ = 0;
 
     std::vector<std::string> players_;
+    std::string preferredBus_;
+    std::unordered_map<std::string, std::string> identities_;
     std::unordered_map<std::string, std::string> ownerToBus_;
     std::unordered_map<std::string, std::string> busToOwner_;
     std::string trackId_;

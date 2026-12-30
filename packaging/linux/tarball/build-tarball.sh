@@ -36,6 +36,17 @@ else
   exit 1
 fi
 
+find "${PKG_ROOT}" -type d -exec chmod 755 {} +
+if [[ -d "${PKG_ROOT}/share" ]]; then
+  find "${PKG_ROOT}/share" -type f -exec chmod 644 {} +
+fi
+if [[ -f "${PKG_ROOT}/bin/mydock" ]]; then
+  chmod 755 "${PKG_ROOT}/bin/mydock"
+fi
+if [[ -f "${PKG_ROOT}/bin/mydock-control" ]]; then
+  chmod 755 "${PKG_ROOT}/bin/mydock-control"
+fi
+
 cat > "${PKG_ROOT}/install-local.sh" <<'EOF'
 #!/bin/sh
 set -eu

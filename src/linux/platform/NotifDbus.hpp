@@ -17,6 +17,7 @@ namespace mydock::linux_app {
 
 struct NotifItem {
     uint32_t id = 0;
+    uint32_t sourceReplacesId = 0;
     std::string appName;
     std::string appIcon;
     std::string summary;
@@ -77,6 +78,7 @@ private:
     struct IncomingNotif {
         NotifDbus* self = nullptr;
         std::shared_ptr<std::atomic<bool>> alive;
+        uint32_t replacesId = 0;
         std::string appName;
         std::string appIcon;
         std::string summary;
@@ -95,7 +97,8 @@ private:
                             const std::string& appIcon,
                             const std::string& summary,
                             const std::string& body,
-                            int urgency);
+                            int urgency,
+                            uint32_t replacesId = 0);
 
     static GDBusMessage* OnMonitorFilter(GDBusConnection* conn,
                                          GDBusMessage* message,

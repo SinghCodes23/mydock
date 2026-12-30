@@ -22,6 +22,9 @@ void PrintHelp() {
         << "  --hide           Hide the notch window\n"
         << "  --launcher       Open the launcher overlay\n"
         << "  --clipboard      Open the Files & Clipboard slide (Clips tab)\n"
+        << "  --lyrics         Toggle synced lyrics panel on the Music slide\n"
+        << "  --mic-mute       Toggle microphone mute\n"
+        << "  --dnd            Toggle Do Not Disturb\n"
         << "  --reload         Reload configuration from disk\n"
         << "  --check-update   Check GitHub Releases for a newer version\n"
         << "  --quit           Quit the running mydock instance\n"
@@ -59,6 +62,12 @@ int main(int argc, char** argv) {
         } else if (arg == "--clipboard") {
             ipcCmd = "clipboard";
             initial = InitialAction::Clipboard;
+        } else if (arg == "--lyrics") {
+            ipcCmd = "lyrics";
+        } else if (arg == "--mic-mute") {
+            ipcCmd = "mic-mute";
+        } else if (arg == "--dnd") {
+            ipcCmd = "dnd";
         } else if (arg == "--reload") {
             ipcCmd = "reload";
         } else if (arg == "--check-update") {
@@ -80,7 +89,8 @@ int main(int argc, char** argv) {
             }
             return 0;
         }
-        if (ipcCmd == "reload" || ipcCmd == "quit" || ipcCmd == "hide") {
+        if (ipcCmd == "reload" || ipcCmd == "quit" || ipcCmd == "hide" ||
+            ipcCmd == "lyrics" || ipcCmd == "mic-mute" || ipcCmd == "dnd") {
             std::cerr << "mydock is not running.\n";
             return 1;
         }

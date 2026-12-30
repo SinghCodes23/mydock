@@ -636,8 +636,8 @@ void NotchRenderer::DrawCollapsedPill(cairo_t* cr, const NotchBounds& b, const N
         return;
     }
 
-    // Priority 3: Active notification banner (respects Do Not Disturb)
-    if (st.activeBanner && !st.dnd) {
+    // Priority 3: Active notification banner (respects Do Not Disturb and Focus work quiet mode)
+    if (st.activeBanner && !st.dnd && !st.focusQuiet) {
         const NotifItem& n = *st.activeBanner;
         DrawBellIcon(cr, b.x + 20.0, cy, 13.0, 0.98, 0.80, 0.28, 1.0);
         std::string line;
@@ -821,12 +821,27 @@ void NotchRenderer::DrawMusicSlide(cairo_t* cr, double x, double y, double w, do
     const double infoX = x + artSz + 20.0;
     const double infoW = w - artSz - 24.0;
 
-    // Player badge
+    // Player badge (clickable to cycle when multiple MPRIS players exist)
     if (!st.media.playerName.empty()) {
-        DrawText(cr, st.media.playerName, infoX, artY, infoW - 36.0, 16.0, 10.5, true,
+        const bool multi = st.mediaSources.size() > 1;
+        const std::string badge = multi
+                                      ? (st.media.playerName + " \xE2\x96\xB8 " + std::to_string(st.mediaSources.size()))
+                                      : st.media.playerName;
+        const double badgeW = multi
+                                  ? std::min(infoW - 40.0, std::max(72.0, 22.0 + static_cast<double>(badge.size()) * 6.5))
+                                  : (infoW - 36.0);
+        if (multi && st.hoverHitId == HitId::CyclePlayer) {
+            RoundedRect(cr, infoX - 6.0, artY - 1.0, badgeW + 12.0, 18.0, 9.0);
+            cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.12);
+            cairo_fill(cr);
+        }
+        DrawText(cr, badge, infoX, artY, badgeW, 16.0, 10.5, true,
                  st.artColorValid ? st.artR : 0.62,
                  st.artColorValid ? st.artG : 0.72,
                  st.artColorValid ? st.artB : 0.95, 0.95);
+        if (multi) {
+            AddHit(infoX - 6.0, artY - 2.0, badgeW + 12.0, 20.0, HitId::CyclePlayer);
+        }
     }
 
     // Lyrics toggle button (top right of music slide)
@@ -863,7 +878,9 @@ void NotchRenderer::DrawMusicSlide(cairo_t* cr, double x, double y, double w, do
                st.artColorValid ? st.artR : 0.96,
                st.artColorValid ? st.artG : 0.96,
                st.artColorValid ? st.artB : 0.98);
-    AddHit(barX - 4.0, seekY - 5.0, barW + 8.0, 24.0, HitId::SeekBar);
+    if (st.media.canSeek && st.media.durationMs > 0) {
+        AddHit(barX - 4.0, seekY - 5.0, barW + 8.0, 24.0, HitId::SeekBar);
+    }
     DrawText(cr, st.media.durationMs > 0 ? FormatDurationMs(st.media.durationMs) : "--:--",
              barX + barW + 4.0, seekY - 2.0, timeW, 18.0, 10.5, false, 0.58, 0.58, 0.62, 1.0,
              TextAlign::Right, true, false);
@@ -1130,7 +1147,8 @@ void NotchRenderer::DrawClipboardSlide(cairo_t* cr, double x, double y, double w
         const double gap = 8.0;
         const double tileW = (w - gap * (cols - 1)) / cols;
         const double tileH = 54.0;
-        const int startIdx = std::max(0, st.shelfScroll * cols);
+        const int totalRows = (static_cast<int>(st.shelfItems.size()) + cols - 1) / cols;
+        const int startIdx = std::clamp(st.shelfScroll, 0, std::max(0, totalRows - 2)) * cols;
         for (int idx = startIdx; idx < static_cast<int>(st.shelfItems.size()) && idx < startIdx + cols * 2; ++idx) {
             const ShelfItem& it = st.shelfItems[idx];
             const int local = idx - startIdx;
@@ -1293,10 +1311,15 @@ void NotchRenderer::DrawControlsSlide(cairo_t* cr, double x, double y, double w,
         AddHit(tx, ty, tw, th, id);
     };
 
+    std::string dndLabel = "DND";
+    if (st.dnd && st.dndRemSec > 0) {
+        const int64_t mins = (st.dndRemSec + 59) / 60;
+        dndLabel = "DND " + std::to_string(mins) + "m";
+    }
     drawTile(0, 0, "Wi-Fi", st.radios.wifiEnabled, HitId::WifiToggle, 0);
     drawTile(1, 0, "Bluetooth", st.radios.btEnabled, HitId::BtToggle, 1);
     drawTile(0, 1, st.audio.micMuted ? "Muted" : "Mic On", !st.audio.micMuted, HitId::MicToggle, 2);
-    drawTile(1, 1, "DND", st.dnd, HitId::DndToggle, 3);
+    drawTile(1, 1, dndLabel, st.dnd, HitId::DndToggle, 3);
 
     // Bottom actions: Lock & Settings
     const double actY = y + 114.0;

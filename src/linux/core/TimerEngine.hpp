@@ -41,6 +41,7 @@ public:
     bool Tick(int64_t deltaMs);
     TimerSnapshot Snapshot() const;
     bool HasActiveIndicator() const;
+    bool IsFocusQuiet() const;
 
 private:
     int64_t FocusLengthMs(FocusPhase phase) const;

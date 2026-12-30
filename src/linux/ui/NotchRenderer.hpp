@@ -40,6 +40,7 @@ enum class HitId : int {
     Loop,
     LyricsToggle,
     RaisePlayer,
+    CyclePlayer,
 
     // Clock / Focus slide
     ModeTimer,
@@ -122,6 +123,7 @@ struct NotchViewState {
     uint32_t hoverHitData = 0;
 
     bool dnd = false;
+    bool focusQuiet = false;
     int64_t dndRemSec = 0;
     bool updateAvailable = false;
     std::string updateTag;
@@ -129,6 +131,7 @@ struct NotchViewState {
 
     // Music
     MediaState media;
+    std::vector<MediaSource> mediaSources;
     cairo_surface_t* albumArt = nullptr;
     double artR = 0.35;
     double artG = 0.45;

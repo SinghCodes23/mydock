@@ -11,7 +11,7 @@ makedepends=('cmake' 'ninja' 'pkgconf' 'gcc' 'gtk4-layer-shell')
 optdepends=(
   'gtk4-layer-shell: Wayland top-edge layer-shell anchoring'
   'wireplumber: audio volume and microphone controls'
-  'pulseaudio-alsa: alternative audio controls'
+  'libpulse: alternative audio controls (pactl)'
   'networkmanager: Wi-Fi toggle'
   'bluez-utils: Bluetooth toggle'
 )

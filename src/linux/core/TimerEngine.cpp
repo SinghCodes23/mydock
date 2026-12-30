@@ -362,4 +362,8 @@ bool TimerEngine::HasActiveIndicator() const {
     return running_ || started_ || alertActive_;
 }
 
+bool TimerEngine::IsFocusQuiet() const {
+    return mode_ == TimerMode::Focus && running_ && focusPhase_ == FocusPhase::Work && !alertActive_;
+}
+
 }  // namespace mydock::linux_app

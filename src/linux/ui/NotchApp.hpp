@@ -20,9 +20,12 @@
 #include <gtk/gtk.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -89,6 +92,8 @@ private:
     static void OnActionClipboard(GSimpleAction* action, GVariant* param, gpointer userData);
     static void OnActionSettings(GSimpleAction* action, GVariant* param, gpointer userData);
     static void OnActionDnd(GSimpleAction* action, GVariant* param, gpointer userData);
+    static void OnActionDnd30(GSimpleAction* action, GVariant* param, gpointer userData);
+    static void OnActionDnd60(GSimpleAction* action, GVariant* param, gpointer userData);
     static void OnActionUpdate(GSimpleAction* action, GVariant* param, gpointer userData);
     static void OnActionHide(GSimpleAction* action, GVariant* param, gpointer userData);
     static void OnActionQuit(GSimpleAction* action, GVariant* param, gpointer userData);
@@ -99,10 +104,16 @@ private:
     void UpdateInputRegion(const NotchBounds& b);
     void UpdateKeyboardMode();
     void UpdateSpringTargets();
-    void LoadAlbumArt(const std::string& path);
+    void LoadAlbumArt(const std::string& path, bool isTemp = false);
+    void UpdateAlbumArt(const MediaState& st);
     void ClearAlbumArt();
     void FetchLyricsIfNeeded(bool force = false);
+    void StartSysWorker();
+    void StopSysWorker();
+    void SysWorkerLoop();
+    void EnqueueSysAction(std::function<void(SysInfo&)> fn);
     void RefreshSysInfo();
+    void RefreshFileIndex();
     void ReloadConfig();
     void ShowToast(const std::string& msg, int durationMs = 1800);
     void OpenLauncher();
@@ -153,6 +164,7 @@ private:
     GtkWidget* drawingArea_ = nullptr;
     GtkWidget* popover_ = nullptr;
     GdkClipboard* clipboard_ = nullptr;
+    GCancellable* clipCancellable_ = nullptr;
     guint ipcSourceId_ = 0;
     guint periodicTimerId_ = 0;
     guint hoverTimerId_ = 0;
@@ -194,6 +206,8 @@ private:
 
     // Media & lyrics & art
     std::string loadedArtPath_;
+    std::string requestedArtUrl_;
+    std::string downloadedArtPath_;
     cairo_surface_t* albumArt_ = nullptr;
     double artR_ = 0.35;
     double artG_ = 0.45;
@@ -215,8 +229,21 @@ private:
     AudioState audio_{};
     RadioState radios_{};
     int periodicTickCount_ = 0;
-    std::atomic<bool> sysInfoBusy_{false};
-    std::thread sysInfoThread_;
+    std::mutex sysMtx_;
+    std::condition_variable sysCv_;
+    bool sysStop_ = false;
+    bool sysRefreshPending_ = false;
+    int pendingVolPct_ = -1;
+    int pendingBrightPct_ = -1;
+    std::deque<std::function<void(SysInfo&)>> sysActions_;
+    std::thread sysWorker_;
+
+    // Background file search indexing
+    std::vector<std::string> indexedSearchFolders_;
+    std::atomic<bool> stopFileScan_{false};
+    std::atomic<bool> fileScanBusy_{false};
+    std::atomic<bool> fileScanPending_{false};
+    std::thread fileScanThread_;
 
     // Launcher state
     bool launcherOpen_ = false;

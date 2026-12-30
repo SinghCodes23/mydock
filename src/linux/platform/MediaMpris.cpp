@@ -101,7 +101,47 @@ void MediaMpris::Stop() {
     }
     ownerToBus_.clear();
     busToOwner_.clear();
+    identities_.clear();
+    preferredBus_.clear();
     players_.clear();
+}
+
+std::string MediaMpris::LabelForPlayer(const std::string& busName) const {
+    if (auto it = identities_.find(busName); it != identities_.end() && !it->second.empty()) {
+        return it->second;
+    }
+    return PrettyPlayerName(busName);
+}
+
+std::vector<MediaSource> MediaMpris::Sources() const {
+    std::vector<MediaSource> out;
+    out.reserve(players_.size());
+    for (const auto& p : players_) {
+        out.push_back(MediaSource{p, LabelForPlayer(p)});
+    }
+    return out;
+}
+
+void MediaMpris::SelectPlayer(const std::string& busName) {
+    if (busName.empty()) return;
+    if (std::find(players_.begin(), players_.end(), busName) == players_.end()) {
+        return;
+    }
+    preferredBus_ = busName;
+    FetchPlayerProps(busName);
+    if (identities_.find(busName) == identities_.end()) {
+        FetchPlayerIdentity(busName);
+    }
+}
+
+void MediaMpris::NextPlayer() {
+    if (players_.size() < 2) return;
+    auto it = std::find(players_.begin(), players_.end(), state_.busName);
+    size_t nextIdx = 0;
+    if (it != players_.end()) {
+        nextIdx = (static_cast<size_t>(it - players_.begin()) + 1) % players_.size();
+    }
+    SelectPlayer(players_[nextIdx]);
 }
 
 void MediaMpris::OnBusReady(GObject* /*source*/, GAsyncResult* res, gpointer userData) {
@@ -202,7 +242,7 @@ void MediaMpris::OnListNamesDone(GObject* source, GAsyncResult* res, gpointer us
     g_variant_iter_free(iter);
     g_variant_unref(ret);
 
-    // Prune stale owner mappings for players that vanished.
+    // Prune stale owner & identity mappings for players that vanished.
     for (auto it = self->busToOwner_.begin(); it != self->busToOwner_.end();) {
         if (std::find(self->players_.begin(), self->players_.end(), it->first) == self->players_.end()) {
             self->ownerToBus_.erase(it->second);
@@ -210,6 +250,17 @@ void MediaMpris::OnListNamesDone(GObject* source, GAsyncResult* res, gpointer us
         } else {
             ++it;
         }
+    }
+    for (auto it = self->identities_.begin(); it != self->identities_.end();) {
+        if (std::find(self->players_.begin(), self->players_.end(), it->first) == self->players_.end()) {
+            it = self->identities_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (!self->preferredBus_.empty() &&
+        std::find(self->players_.begin(), self->players_.end(), self->preferredBus_) == self->players_.end()) {
+        self->preferredBus_.clear();
     }
 
     if (self->players_.empty()) {
@@ -329,43 +380,52 @@ void MediaMpris::OnGetAllDone(GObject* source, GAsyncResult* res, gpointer userD
         g_variant_unref(statusVar);
     }
 
+    const bool hasPreferred = !self->preferredBus_.empty();
     const bool switchPlayer =
         !self->state_.active ||
         self->state_.busName == busName ||
-        (isPlaying && !self->state_.playing);
+        (hasPreferred && busName == self->preferredBus_) ||
+        (!hasPreferred && isPlaying && !self->state_.playing);
 
     if (switchPlayer) {
         const bool isNewPlayer = (self->state_.busName != busName);
         if (isNewPlayer) {
             self->state_ = MediaState{};
             self->state_.busName = busName;
-            self->state_.playerName = PrettyPlayerName(busName);
+            self->state_.playerName = self->LabelForPlayer(busName);
             self->trackId_.clear();
         }
         self->state_.active = true;
         self->ApplyPropertiesDict(dict, true);
 
-        if (isNewPlayer) {
-            auto* idCtx = new PlayerQueryCtx{self, self->alive_, busName};
-            g_dbus_connection_call(
-                self->bus_,
-                busName.c_str(),
-                kMprisPath,
-                "org.freedesktop.DBus.Properties",
-                "Get",
-                g_variant_new("(ss)", kMprisRootIface, "Identity"),
-                G_VARIANT_TYPE("(v)"),
-                G_DBUS_CALL_FLAGS_NONE,
-                1500,
-                self->cancellable_,
-                &MediaMpris::OnGetIdentityDone,
-                idCtx);
+        if (isNewPlayer || self->identities_.find(busName) == self->identities_.end()) {
+            self->FetchPlayerIdentity(busName);
         }
         self->EmitChange();
+    } else if (self->identities_.find(busName) == self->identities_.end()) {
+        self->FetchPlayerIdentity(busName);
     }
 
     g_variant_unref(dict);
     g_variant_unref(ret);
+}
+
+void MediaMpris::FetchPlayerIdentity(const std::string& busName) {
+    if (!bus_ || !started_ || busName.empty()) return;
+    auto* idCtx = new PlayerQueryCtx{this, alive_, busName};
+    g_dbus_connection_call(
+        bus_,
+        busName.c_str(),
+        kMprisPath,
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        g_variant_new("(ss)", kMprisRootIface, "Identity"),
+        G_VARIANT_TYPE("(v)"),
+        G_DBUS_CALL_FLAGS_NONE,
+        1500,
+        cancellable_,
+        &MediaMpris::OnGetIdentityDone,
+        idCtx);
 }
 
 void MediaMpris::OnGetIdentityDone(GObject* source, GAsyncResult* res, gpointer userData) {
@@ -381,18 +441,21 @@ void MediaMpris::OnGetIdentityDone(GObject* source, GAsyncResult* res, gpointer 
         return;
     }
     MediaMpris* self = ctx->self;
-    if (self->state_.busName == ctx->busName) {
-        GVariant* val = nullptr;
-        g_variant_get(ret, "(v)", &val);
-        if (val && g_variant_is_of_type(val, G_VARIANT_TYPE_STRING)) {
-            const gchar* id = g_variant_get_string(val, nullptr);
-            if (id && id[0] != '\0') {
+    GVariant* val = nullptr;
+    g_variant_get(ret, "(v)", &val);
+    if (val && g_variant_is_of_type(val, G_VARIANT_TYPE_STRING)) {
+        const gchar* id = g_variant_get_string(val, nullptr);
+        if (id && id[0] != '\0') {
+            self->identities_[ctx->busName] = id;
+            if (self->state_.busName == ctx->busName) {
                 self->state_.playerName = id;
+                self->EmitChange();
+            } else if (self->players_.size() > 1) {
                 self->EmitChange();
             }
         }
-        if (val) g_variant_unref(val);
     }
+    if (val) g_variant_unref(val);
     g_variant_unref(ret);
 }
 
@@ -569,6 +632,7 @@ void MediaMpris::OnPropertiesChanged(GDBusConnection* /*conn*/,
                 g_variant_unref(stVar);
                 g_variant_unref(changed);
                 g_variant_unref(invalidated);
+                self->preferredBus_.clear();
                 if (!resolved.empty()) {
                     self->FetchPlayerProps(resolved);
                 } else {
