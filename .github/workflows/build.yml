@@ -44,3 +44,45 @@ jobs:
           name: notiflistener-windows-x64
           path: spike-out
           if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            ninja-build \
+            pkg-config \
+            libgtk-4-dev \
+            libcurl4-openssl-dev \
+            dpkg-dev
+          sudo apt-get install -y --no-install-recommends libgtk4-layer-shell-dev || true
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr \
+            -DMYDOCK_BUILD_GUI=ON
+
+      - name: Build (Release)
+        run: cmake --build build
+
+      - name: Run tests
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Stage and build .deb package
+        run: |
+          DESTDIR="${PWD}/staging" cmake --install build
+          ./packaging/linux/deb/build-deb.sh staging dist
+
+      - name: Upload Linux .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mydock-linux-deb
+          path: dist/*.deb
+          if-no-files-found: error

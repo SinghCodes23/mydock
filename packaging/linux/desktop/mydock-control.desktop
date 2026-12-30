@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=mydock Settings
+GenericName=mydock Control Center
+Comment=Configure mydock appearance, slides, hotkeys, notifications, and updates
+Exec=mydock-control
+Icon=mydock
+Terminal=false
+Categories=Settings;DesktopSettings;Utility;
+Keywords=mydock;settings;preferences;dock;notch;
+StartupNotify=true

@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.singhcodes23.mydock</id>
+  <name>mydock</name>
+  <summary>Floating top-edge notch with media, clipboard, timer, launcher, and file shelf</summary>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="io.github.singhcodes23">
+    <name>Mancirat Singh</name>
+  </developer>
+  <description>
+    <p>
+      mydock is a lightweight, native C++20 and GTK4 floating top-edge notch for Linux desktops.
+      It combines MPRIS2 media playback with synced lyrics, a persistent file drop shelf with ZIP
+      bundling, clipboard history with pinning, a timer/stopwatch/focus suite, a quick launcher
+      with calculator and unit conversions, notification previews, and system controls.
+    </p>
+  </description>
+  <launchable type="desktop-id">mydock.desktop</launchable>
+  <categories>
+    <category>Utility</category>
+    <category>System</category>
+  </categories>
+  <keywords>
+    <keyword>dock</keyword>
+    <keyword>notch</keyword>
+    <keyword>media</keyword>
+    <keyword>clipboard</keyword>
+    <keyword>timer</keyword>
+    <keyword>launcher</keyword>
+  </keywords>
+  <url type="homepage">https://github.com/SinghCodes23/mydock</url>
+  <url type="bugtracker">https://github.com/SinghCodes23/mydock/issues</url>
+  <url type="vcs-browser">https://github.com/SinghCodes23/mydock</url>
+  <content_rating type="oars-1.1"/>
+  <provides>
+    <binary>mydock</binary>
+    <binary>mydock-control</binary>
+  </provides>
+  <releases>
+    <release version="1.2.0" date="2026-12-19">
+      <description>
+        <p>Initial native Linux GTK4 port with MPRIS2 media, lyrics, file shelf, clipboard, timer/focus, launcher, system controls, and signed APT/RPM packaging.</p>
+      </description>
+    </release>
+  </releases>
+</component>

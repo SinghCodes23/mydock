@@ -1,0 +1,29 @@
+[Desktop Entry]
+Type=Application
+Name=mydock
+GenericName=Dynamic Notch Dock
+Comment=Sleek floating top-edge notch with media controls, clipboard, timer, launcher, and file shelf
+Exec=mydock
+Icon=mydock
+Terminal=false
+Categories=Utility;System;
+Keywords=dock;notch;media;clipboard;timer;launcher;shelf;
+StartupNotify=false
+X-GNOME-Autostart-enabled=true
+Actions=Toggle;Launcher;Clipboard;Settings;
+
+[Desktop Action Toggle]
+Name=Toggle Notch
+Exec=mydock --toggle
+
+[Desktop Action Launcher]
+Name=Open Launcher
+Exec=mydock --launcher
+
+[Desktop Action Clipboard]
+Name=Open Clipboard
+Exec=mydock --clipboard
+
+[Desktop Action Settings]
+Name=Settings
+Exec=mydock-control

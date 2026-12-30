@@ -1,0 +1,92 @@
+.TH MYDOCK 1 "December 2026" "mydock 1.2.0" "User Commands"
+.SH NAME
+mydock \- floating top-edge dynamic notch for Linux desktops
+.SH SYNOPSIS
+.B mydock
+.RI [ OPTION ]
+.br
+.B mydock-control
+.SH DESCRIPTION
+.B mydock
+is a native C++20 and GTK4 floating top-edge notch inspired by dynamic island
+interfaces. It provides MPRIS2 media controls and synced LRCLIB lyrics, a file
+drop shelf with ZIP archiving, clipboard history with pinning and app
+exclusions, a timer, stopwatch, and focus session engine, a quick launcher
+with calculator and unit conversions, desktop notification previews, and basic
+system controls.
+.PP
+When an instance of
+.B mydock
+is already running, passing a control flag forwards the command to the active
+instance over its Unix domain socket
+.RI ( $XDG_RUNTIME_DIR/mydock.sock ,
+falling back to
+.IR /tmp/mydock-<uid>.sock ).
+.PP
+On Wayland compositors that support
+.BR gtk4-layer-shell ,
+the notch anchors directly to the top edge of the monitor. On GNOME Wayland and
+X11, it gracefully falls back to a floating top-centered window.
+.SH OPTIONS
+.TP
+.B \-\-toggle
+Toggle the notch between collapsed and expanded states.
+.TP
+.B \-\-show
+Expand and show the notch.
+.TP
+.B \-\-hide
+Collapse or hide the notch.
+.TP
+.B \-\-launcher
+Open the quick launcher overlay.
+.TP
+.B \-\-clipboard
+Open the clipboard history slide.
+.TP
+.B \-\-lyrics
+Toggle the synced lyrics panel on the Music slide.
+.TP
+.B \-\-mic\-mute
+Toggle microphone mute.
+.TP
+.B \-\-dnd
+Toggle Do Not Disturb.
+.TP
+.B \-\-reload
+Reload configuration from disk in the running instance.
+.TP
+.B \-\-quit
+Terminate the running
+.B mydock
+instance.
+.TP
+.B \-\-check-update
+Check GitHub Releases for a newer version of
+.BR mydock .
+.TP
+.B \-\-version
+Print the version string and exit.
+.TP
+.B \-\-help
+Display usage information and exit.
+.SH FILES
+.TP
+.I $XDG_CONFIG_HOME/mydock/config.json
+User configuration file (defaults to
+.IR ~/.config/mydock/config.json ).
+Editable via
+.BR mydock-control .
+.TP
+.I $XDG_RUNTIME_DIR/mydock.sock
+Single-instance IPC socket (fallback:
+.IR /tmp/mydock-<uid>.sock ).
+.SH SEE ALSO
+.BR mydock-control (1)
+.PP
+Project homepage and releases:
+.I https://github.com/SinghCodes23/mydock
+.SH AUTHOR
+Mancirat Singh
+.SH LICENSE
+MIT License.
